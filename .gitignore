@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.Python
+build/
+dist/
+*.whl
+*.egg
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Model checkpoints / training outputs (regenerable)
+results/
+checkpoints/
+*.pt
+*.pth
+xml_verify_out/
+
+# SUMO simulation outputs (both root and sumo/ folder)
+tripinfo.xml
+emissions.xml
+fcd.xml
+sumo/tripinfo.xml
+sumo/emissions.xml
+sumo/fcd.xml
+emissions_out.xml
+*.tfevents.*
+
+# Archives / backups (no source control for zips)
+*.zip
+*.rar
+*.7z
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+tempCodeRunnerFile.py
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs
+*.log
+
+# Testing / coverage
+.coverage
+htmlcov/
+.pytest_cache/

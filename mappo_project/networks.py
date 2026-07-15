@@ -94,6 +94,22 @@ from .sumo_env import *
 __all__ = ['ActorNetwork', 'CriticNetwork', 'HierarchicalGATAggregator', 'FlatGATAggregator', '_TLS_INDEX', 'GATIntentAggregator', '_STATIC_ADJ_MASK']
 
 
+# ---------------------------------------------------------------------------
+# FIX-3: Weight initialization helpers
+# ---------------------------------------------------------------------------
+# PyTorch defaults use kaiming_uniform_ (designed for ReLU), which produces
+# logits with large initial magnitude — causing the Categorical policy to
+# start near-deterministic from episode 0.  Orthogonal init with small gain
+# on the action head ensures ~uniform initial distribution (high entropy).
+
+def _init_weights(module: nn.Module, gain: float = 1.0) -> None:
+    """Orthogonal init for Linear layers; zero bias. Applied via model.apply()."""
+    if isinstance(module, nn.Linear):
+        nn.init.orthogonal_(module.weight, gain=gain)
+        if module.bias is not None:
+            nn.init.constant_(module.bias, 0.0)
+
+
 class ActorNetwork(nn.Module):
     def __init__(self, state_dim: int, action_dim: int, intent_dim: int = INTENT_SHARING_DIM):
         super().__init__()
@@ -111,6 +127,14 @@ class ActorNetwork(nn.Module):
         )
         self.action_head = nn.Linear(HIDDEN_DIM, action_dim)
         self.intent_head = nn.Linear(HIDDEN_DIM, intent_dim)
+
+        # FIX-3: Orthogonal init — feature_net with gain=sqrt(2) (ReLU),
+        # action_head with gain=0.01 (near-uniform initial policy),
+        # intent_head with gain=1.0 (followed by tanh, no need for small gain).
+        _relu_gain = nn.init.calculate_gain('relu')
+        self.feature_net.apply(lambda m: _init_weights(m, gain=_relu_gain))
+        self.action_head.apply(lambda m: _init_weights(m, gain=0.01))
+        self.intent_head.apply(lambda m: _init_weights(m, gain=1.0))
 
     def forward(self, state: torch.Tensor, intent: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         combined  = torch.cat([state, intent], dim=-1)
@@ -138,6 +162,12 @@ class CriticNetwork(nn.Module):
         )
         self.value_head = nn.Linear(HIDDEN_DIM, 1)
 
+        # FIX-3: Orthogonal init — feature_net with gain=sqrt(2) (ReLU),
+        # value_head with gain=1.0 (linear value function, no saturation).
+        _relu_gain = nn.init.calculate_gain('relu')
+        self.feature_net.apply(lambda m: _init_weights(m, gain=_relu_gain))
+        self.value_head.apply(lambda m: _init_weights(m, gain=1.0))
+
     def forward(self, state: torch.Tensor, global_intent: torch.Tensor) -> torch.Tensor:
         # state:         (batch, state_dim)
         # global_intent: (batch, n_agents * intent_dim)  -- flattened intent matrix
@@ -151,6 +181,12 @@ class HierarchicalGATAggregator(nn.Module):
         super().__init__()
         self.intent_dim  = intent_dim
         self.n_clusters  = len(LOCAL_CLUSTERS)
+        # FIX-D: gateway_idx is stored for potential future use (e.g.
+        # priority aggregation for the gateway intersection) but is NOT
+        # currently referenced in forward().  The forward() path uses
+        # data_index to slice intents into cluster/local batches; the
+        # cluster-level global GAT operates over cluster centroids, and
+        # per-agent priority weighting is not yet implemented.
         self.gateway_idx = _TLS_INDEX[GATEWAY_NODE]
 
         if PYG_AVAILABLE:
@@ -180,6 +216,12 @@ class HierarchicalGATAggregator(nn.Module):
             self.global_Wq = nn.Linear(intent_dim, intent_dim, bias=False)
             self.global_Wk = nn.Linear(intent_dim, intent_dim, bias=False)
             self.global_Wv = nn.Linear(intent_dim, intent_dim, bias=False)
+
+            # FIX-3: Orthogonal init for fallback Q/K/V attention layers
+            for ml in (self.local_Wq, self.local_Wk, self.local_Wv):
+                ml.apply(lambda m: _init_weights(m, gain=nn.init.calculate_gain('relu')))
+            for w in (self.global_Wq, self.global_Wk, self.global_Wv):
+                _init_weights(w, gain=nn.init.calculate_gain('relu'))
 
         # GAT v2: Attention-based cluster pooling
         self.cluster_poolers = nn.ModuleList([
@@ -294,6 +336,117 @@ class HierarchicalGATAggregator(nn.Module):
         self.last_gates = torch.stack(gate_list).detach().cpu().numpy().flatten() # (n,)
         return torch.stack(out_rows, dim=0)  # (n, intent_dim)
 
+    def _get_local_ei_batched(self, ci: int, batch_size: int,
+                               cluster_n: int, device: torch.device) -> "torch.Tensor":
+        """Block-diagonal edge index for `batch_size` copies of a local cluster.
+
+        Replaces looping in Python over the batch dimension: PyG's GATConv
+        already supports arbitrary disjoint graphs in one call as long as the
+        edge index offsets each copy by `b * cluster_n`. We build this once
+        per (ci, batch_size) combination and cache it, exactly mirroring the
+        single-graph edge-index caching already done for the unbatched path.
+        """
+        cache_attr = f"_local_ei_batched_{ci}_{batch_size}"
+        cached = getattr(self, cache_attr, None)
+        if cached is not None and cached.device == device:
+            return cached
+        base = self._get_local_ei(ci, device)  # (2, E) for one cluster copy
+        offsets = (torch.arange(batch_size, device=device) * cluster_n)
+        offsets = offsets.view(batch_size, 1, 1)              # (B, 1, 1)
+        ei = base.unsqueeze(0) + offsets                       # (B, 2, E)
+        ei = ei.permute(1, 0, 2).reshape(2, -1)                # (2, B*E)
+        setattr(self, cache_attr, ei)
+        return ei
+
+    def _get_global_ei_batched(self, batch_size: int,
+                                n_clusters: int, device: torch.device) -> "torch.Tensor":
+        cache_attr = f"_global_ei_batched_{batch_size}"
+        cached = getattr(self, cache_attr, None)
+        if cached is not None and cached.device == device:
+            return cached
+        base = self._get_global_ei(device)
+        offsets = (torch.arange(batch_size, device=device) * n_clusters)
+        offsets = offsets.view(batch_size, 1, 1)
+        ei = base.unsqueeze(0) + offsets
+        ei = ei.permute(1, 0, 2).reshape(2, -1)
+        setattr(self, cache_attr, ei)
+        return ei
+
+    def forward_batched(self, intent_matrix_batch: torch.Tensor) -> torch.Tensor:
+        """Batched HierGAT forward: (B, n_agents, intent_dim) -> (B, n_agents, intent_dim).
+
+        Numerically identical to calling `forward()` once per batch element,
+        but replaces the implicit Python-level loop over B with a single PyG
+        call per cluster/global step, using block-diagonal edge indices so
+        each batch element's graph stays disjoint from the others (no
+        cross-batch attention leakage). Falls back to the plain
+        Python-loop-over-`forward()` when PyG is unavailable, since the
+        dot-product fallback path has no batched-graph primitive to exploit.
+
+        Use this instead of a manual `for b in range(B): agg(mat[b])` loop
+        whenever you need to run the aggregator over several intent-matrix
+        snapshots at once (e.g. a future `update_gat` that trains on a batch
+        of buffered snapshots rather than one at a time).
+        """
+        if not PYG_AVAILABLE:
+            return torch.stack(
+                [self.forward(intent_matrix_batch[b])
+                 for b in range(intent_matrix_batch.shape[0])],
+                dim=0,
+            )
+
+        device = intent_matrix_batch.device
+        B, n, _ = intent_matrix_batch.shape
+
+        # ── local cluster attention (batched) ─────────────────────────────
+        local_h_batched: list["torch.Tensor | None"] = [None] * n  # each (B, intent_dim)
+        local_out_list: list[torch.Tensor] = []  # each (B, cluster_n, intent_dim)
+
+        for ci, cluster in enumerate(LOCAL_CLUSTERS):
+            cidx      = [_TLS_INDEX[t] for t in cluster]
+            cluster_n = len(cidx)
+            x_local   = intent_matrix_batch[:, cidx, :]                 # (B, cluster_n, D)
+            x_flat    = x_local.reshape(B * cluster_n, self.intent_dim)  # block-diagonal nodes
+            ei        = self._get_local_ei_batched(ci, B, cluster_n, device)
+            h_flat    = torch.relu(self.local_projs[ci](self.local_convs[ci](x_flat, ei)))
+            h_loc     = h_flat.view(B, cluster_n, self.intent_dim)
+            h_loc     = self.local_norm(h_loc + x_local)
+            for j, tls_idx in enumerate(cidx):
+                local_h_batched[tls_idx] = h_loc[:, j, :]
+            local_out_list.append(h_loc)
+
+        # ── global inter-cluster attention (batched) ──────────────────────
+        cluster_reps_list = []
+        for ci, h_loc in enumerate(local_out_list):
+            attn_scores  = self.cluster_poolers[ci](h_loc)          # (B, cluster_n, 1)
+            attn_weights = torch.softmax(attn_scores, dim=1)
+            rep = (h_loc * attn_weights).sum(dim=1)                 # (B, D)
+            cluster_reps_list.append(rep)
+
+        cluster_reps = torch.stack(cluster_reps_list, dim=1)        # (B, n_clusters, D)
+        n_clusters   = cluster_reps.shape[1]
+        reps_flat    = cluster_reps.reshape(B * n_clusters, self.intent_dim)
+        g_ei         = self._get_global_ei_batched(B, n_clusters, device)
+        ctx_flat     = torch.relu(self.global_proj(self.global_conv(reps_flat, g_ei)))
+        global_ctx   = ctx_flat.view(B, n_clusters, self.intent_dim)
+        global_ctx   = self.global_norm(global_ctx + cluster_reps)
+
+        # ── per-node dynamic gating (batched) ──────────────────────────────
+        node_cluster = [CLUSTER_OF[INTERSECTIONS[i]] for i in range(n)]
+
+        out_rows:  list[torch.Tensor] = []
+        gate_list: list[torch.Tensor] = []
+        for tls_idx in range(n):
+            l_vec = local_h_batched[tls_idx]                 # (B, D)
+            g_vec = global_ctx[:, node_cluster[tls_idx], :]  # (B, D)
+            combined_gate_input = torch.cat([l_vec, g_vec], dim=-1)
+            gate = self.context_gate(combined_gate_input)     # (B, 1)
+            gate_list.append(gate)
+            out_rows.append((1.0 - gate) * l_vec + gate * g_vec)
+
+        self.last_gates = torch.stack(gate_list, dim=1).detach().cpu().numpy()  # (B, n)
+        return torch.stack(out_rows, dim=1)  # (B, n, intent_dim)
+
 class FlatGATAggregator(nn.Module):
     """Single-level GAT aggregator — no hierarchical clustering.
 
@@ -316,6 +469,10 @@ class FlatGATAggregator(nn.Module):
             self.Wq = nn.Linear(intent_dim, intent_dim, bias=False)
             self.Wk = nn.Linear(intent_dim, intent_dim, bias=False)
             self.Wv = nn.Linear(intent_dim, intent_dim, bias=False)
+
+            # FIX-3: Orthogonal init for fallback Q/K/V attention layers
+            for w in (self.Wq, self.Wk, self.Wv):
+                _init_weights(w, gain=nn.init.calculate_gain('relu'))
 
         self.norm = nn.LayerNorm(intent_dim)
         self._ei  = None

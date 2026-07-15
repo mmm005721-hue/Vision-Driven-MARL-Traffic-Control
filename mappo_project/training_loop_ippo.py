@@ -63,6 +63,7 @@ from .sumo_env import (
     _STEP_CACHE, _reset_ep_stats, _snapshot_ep_stats, _collect_final_emissions,
     _get_tls_queue_from_detectors, _get_tls_mean_wait, _null_ctx,
     _ALL_SUBSCRIBED_LANES, _ALL_SUBSCRIBED_DETECTORS,
+    _xml_output_args,
     TRACI_AVAILABLE,
 )
 from .networks import _TLS_INDEX
@@ -199,6 +200,7 @@ def _run_sequential_ippo(
     shared_critic_scheduler      = None,
     seed_enable:      bool = False,
     base_seed:        int  = 42,
+    fixed_seed:       bool = False,
 ) -> None:
     """Mirror of _run_training_sequential but for IPPOAgent."""
 
@@ -236,7 +238,7 @@ def _run_sequential_ippo(
         ep_port = BASE_PORT + (ep % 500) + 1
 
         if seed_enable:
-            ep_seed_val = base_seed + ep
+            ep_seed_val = base_seed if fixed_seed else base_seed + ep
             random.seed(ep_seed_val)
             np.random.seed(ep_seed_val)
             torch.manual_seed(ep_seed_val)
@@ -244,7 +246,8 @@ def _run_sequential_ippo(
                 torch.cuda.manual_seed(ep_seed_val)
                 torch.cuda.manual_seed_all(ep_seed_val)
             _ep_sumo_cmd = sumo_cmd + ["--seed", str(ep_seed_val)]
-            _log(f"[IPPO Ep {ep}] Deterministic seed = {ep_seed_val}")
+            _log(f"[IPPO Ep {ep}] Deterministic seed = {ep_seed_val}"
+                 + (" (fixed)" if fixed_seed else f" (base+ep={base_seed}+{ep})"))
         else:
             _ep_sumo_cmd = sumo_cmd
             _log(f"[IPPO Ep {ep}] Starting SUMO on port {ep_port} …")
@@ -469,10 +472,16 @@ def _run_sequential_ippo(
         # ── Fixed-Time comparison ─────────────────────────────────────────
         FT_REFRESH_INTERVAL = 50
         if (fixed_controllers and ep % FT_REFRESH_INTERVAL == 0 and ep > 0):
+            _ft_seed_label_ip = (f"seed={base_seed} (fixed)"
+                                 if fixed_seed else "random seed")
+            if fixed_seed and seed_enable:
+                _ft_refresh_cmd = sumo_cmd + ["--seed", str(base_seed)]
+            else:
+                _ft_refresh_cmd = sumo_cmd
             try:
-                _log(f"[IPPO Ep {ep}] Refreshing Fixed-Time baseline …")
+                _log(f"[IPPO Ep {ep}] Refreshing Fixed-Time baseline ({_ft_seed_label_ip})…")
                 _sr = _run_fixed_time_episode(
-                    sumo_cmd, max(900, sim_max_steps),
+                    _ft_refresh_cmd, max(900, sim_max_steps),
                     BASE_PORT + 701, fixed_controllers)
                 cached_fx_result = {
                     k: v for k, v in _sr.items() if not k.startswith("__")}
@@ -602,6 +611,7 @@ def _run_parallel_ippo(
     shared_critic_scheduler = None,
     seed_enable:      bool = False,
     base_seed:        int  = 42,
+    fixed_seed:       bool = False,
 ) -> None:
     """
     Batched-sequential parallel mode for IPPO.
@@ -654,7 +664,7 @@ def _run_parallel_ippo(
 
             try:
                 if seed_enable:
-                    ep_seed_val = base_seed + ep
+                    ep_seed_val = base_seed if fixed_seed else base_seed + ep
                     random.seed(ep_seed_val)
                     np.random.seed(ep_seed_val)
                     torch.manual_seed(ep_seed_val)
@@ -662,7 +672,8 @@ def _run_parallel_ippo(
                         torch.cuda.manual_seed(ep_seed_val)
                         torch.cuda.manual_seed_all(ep_seed_val)
                     _ep_sumo_cmd = sumo_cmd + ["--seed", str(ep_seed_val)]
-                    _log(f"[IPPO Ep {ep}] Deterministic seed = {ep_seed_val}")
+                    _log(f"[IPPO Ep {ep}] Deterministic seed = {ep_seed_val}"
+                         + (" (fixed)" if fixed_seed else f" (base+ep={base_seed}+{ep})"))
                 else:
                     _ep_sumo_cmd = sumo_cmd
                 _ep_sumo_cmd = list(_ep_sumo_cmd) + _xml_output_args(os.path.join("results", "ippo_xml"))
@@ -961,8 +972,12 @@ def run_training_ippo(
     ev_priority_type: str = "default",
     # Vanilla-PPO specific
     critic_mode:    str  = "local",
+    adaptive_clip:  bool = True,
     seed_enable:    bool = False,
     base_seed:      int  = 42,
+    fixed_seed:     bool = False,
+    reset_lr:       bool = False,
+    cuda_dynamic:   bool = True,
 ) -> None:
     """
     Full training entry-point for IPPO.
@@ -1030,10 +1045,23 @@ def run_training_ippo(
     # ── Device ────────────────────────────────────────────────────────────
     if torch.cuda.is_available():
         device = torch.device("cuda")
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32       = True
-        torch.backends.cudnn.benchmark        = True
-        torch.backends.cudnn.deterministic    = False
+        if seed_enable:
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32       = False
+            torch.backends.cudnn.benchmark        = False
+            torch.backends.cudnn.deterministic    = True
+            torch.use_deterministic_algorithms(True)
+            os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+        elif not cuda_dynamic:
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32       = False
+            torch.backends.cudnn.benchmark        = False
+            torch.backends.cudnn.deterministic    = False
+        else:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32       = True
+            torch.backends.cudnn.benchmark        = True
+            torch.backends.cudnn.deterministic    = False
         try:
             torch.set_float32_matmul_precision("high")
         except Exception:
@@ -1063,6 +1091,17 @@ def run_training_ippo(
           f"clip={CLIP_RATIO}  entropy={ENTROPY_COEFF}")
     print(f"{'='*70}\n")
 
+    # ── Seed before agent network initialisation ─────────────────────────
+    if seed_enable:
+        _seed_msg = f"  Seeding torch/numpy/random with base_seed={base_seed}"
+        random.seed(base_seed)
+        np.random.seed(base_seed)
+        torch.manual_seed(base_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed(base_seed)
+            torch.cuda.manual_seed_all(base_seed)
+        print(_seed_msg, flush=True)
+
     # ── Bootstrap SUMO to read topology ───────────────────────────────────
     print("  Initialising agents (bootstrap SUMO) …")
     _proc = _start_sumo(sumo_cmd, port=BASE_PORT)
@@ -1078,9 +1117,10 @@ def run_training_ippo(
             try:
                 _temp_agents[tls_id] = IPPOAgent(
                     tls_id, device,
-                    critic_mode    = "local",   # temp — upgraded below
-                    reward_func    = _reward_func,
-                    ev_module      = _ev_module,
+                    critic_mode       = "local",   # temp — upgraded below
+                    reward_func       = _reward_func,
+                    ev_module         = _ev_module,
+                    use_adaptive_clip = adaptive_clip,
                 )
             except RuntimeError as e:
                 print(f"    [WARN] Skipping {tls_id}: {e}")
@@ -1105,10 +1145,11 @@ def run_training_ippo(
             for tls_id, _ag in _temp_agents.items():
                 agents[tls_id] = IPPOAgent(
                     tls_id, device,
-                    critic_mode    = "centralised",
-                    shared_critic  = shared_critic,
-                    reward_func    = _reward_func,
-                    ev_module      = _ev_module,
+                    critic_mode       = "centralised",
+                    shared_critic     = shared_critic,
+                    reward_func       = _reward_func,
+                    ev_module         = _ev_module,
+                    use_adaptive_clip = adaptive_clip,
                 )
         else:
             agents = _temp_agents
@@ -1233,6 +1274,16 @@ def run_training_ippo(
         shared_critic_scheduler = optim.lr_scheduler.CosineAnnealingLR(
             shared_critic_optimizer, T_max=max(n_episodes, 1), eta_min=1e-5)
 
+    if reset_lr and resume_from is not None:
+        _init_lr = LEARNING_RATE
+        for ag in agents.values():
+            for pg in ag.actor_optimizer.param_groups:
+                pg['lr'] = _init_lr
+            for pg in ag.critic_optimizer.param_groups:
+                pg['lr'] = _init_lr
+        print(f"  [LR-RESET] All IPPO optimizers reset to initial LR={_init_lr}",
+              flush=True)
+
     print(f"  {len(agents)} agent(s) ready. Starting training ({mode_label}) …\n")
 
     # ── Rich UI ───────────────────────────────────────────────────────────
@@ -1251,6 +1302,13 @@ def run_training_ippo(
         for tl in INTERSECTIONS
         if tl in FIXED_TIME_PLANS
     }
+
+    # Build a seed-aware command for the FT baseline so that, when
+    # fixed_seed=True, the Fixed-Time comparison is also reproducible.
+    if fixed_seed and seed_enable:
+        _ft_sumo_cmd = sumo_cmd + ["--seed", str(base_seed)]
+    else:
+        _ft_sumo_cmd = sumo_cmd
 
     _cached_fx: dict = {}
     _fx_cache_path = os.path.join(save_dir, "checkpoints", "fixed_time_baseline.json")
@@ -1277,10 +1335,13 @@ def run_training_ippo(
                 _cached_fx = {}
 
         if not _cached_fx:
-            print("  [FixedTime] Running baseline …", flush=True)
+            _ft_seed_label = (f"seed={base_seed} (fixed)"
+                              if fixed_seed else "random seed")
+            print(f"  [FixedTime] Running baseline ({_ft_seed_label}) …",
+                  flush=True)
             try:
                 _sr = _run_fixed_time_episode(
-                    sumo_cmd, _fx_steps, BASE_PORT + 700, fixed_controllers)
+                    _ft_sumo_cmd, _fx_steps, BASE_PORT + 700, fixed_controllers)
                 _cached_fx = {k: v for k, v in _sr.items()
                               if not k.startswith("__")}
                 for _k in ("__ev_cleared", "__ev_avg_wait", "__cars_passed",
@@ -1401,6 +1462,7 @@ def run_training_ippo(
             shared_critic_scheduler = shared_critic_scheduler,
             seed_enable      = seed_enable,
             base_seed        = base_seed,
+            fixed_seed       = fixed_seed,
         )
 
         if parallel_mode:

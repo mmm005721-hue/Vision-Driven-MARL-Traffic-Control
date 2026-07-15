@@ -96,7 +96,7 @@ from .config import *
 from .sumo_env import *
 from .agent import *
 
-__all__ = ['_smooth', '_stats', '_add_glow_line', '_safe_fill', '_fix_single_ep_axis', 'ResultsWriter', 'TrainingPlotter', 'TBComparisonLogger', 'export_comparison_excel', 'plot_comparison', 'safe_improvement_pct', 'RichUI']
+__all__ = ['_smooth', '_stats', '_add_glow_line', '_safe_fill', '_fix_single_ep_axis', 'ResultsWriter', 'KLDiagnosticsWriter', 'TrainingPlotter', 'TBComparisonLogger', 'export_comparison_excel', 'plot_comparison', 'safe_improvement_pct', 'RichUI']
 
 
 def _smooth(values, window=5):
@@ -226,6 +226,103 @@ class ResultsWriter:
 
     def close(self):
         self.f.close()
+
+
+class KLDiagnosticsWriter:
+    """CSV logger for per-episode / per-agent KL diagnostics.
+
+    Unlike ResultsWriter (one row per episode, one column per intersection),
+    this writes one row per (episode, tls_id) pair -- i.e. multiple rows can
+    share the same episode number, which ResultsWriter's dedup logic does not
+    support. Surfaces two KL signals per agent per episode, both computed
+    inside agent.train_epoch():
+
+      * approx_kl -- the sample-based PPO estimator
+        (mean(old_log_prob - new_log_prob)), computed only on the actions
+        that were actually sampled.  DIAGNOSTIC ONLY -- kept for comparison;
+        not fed back into any controller, clip adaptation, or optimizer logic.
+        Can be negative (no non-negativity guarantee).
+      * true_kl   -- the full distributional KL(old || new) computed from
+        the complete logit vectors (compute_kl_from_logits).  Mathematically
+        guaranteed >= 0 (Gibbs' inequality).  This IS the signal fed into
+        KLAdaptiveLRController and KLAdaptiveClipController (see FIX-2 in
+        agent.py train_epoch()).
+
+    Purely additive logging -- does not touch training behavior.
+
+    Columns: episode, tls_id, approx_kl, true_kl, kl_increased, kl_decreased, kl_unchanged, kl_degenerate, consec_increases, lr_pinned
+    """
+
+    _SAFE_FALLBACK = os.path.join(os.path.expanduser("~"), "sumo_logs")
+    _FIELDNAMES = ["episode", "tls_id", "approx_kl", "true_kl",
+                   "kl_increased", "kl_decreased", "kl_unchanged", "kl_degenerate",
+                   "consec_increases", "lr_pinned"]
+
+    @staticmethod
+    def _is_writable(directory):
+        try:
+            os.makedirs(directory, exist_ok=True)
+            tp = os.path.join(directory, ".write_test")
+            with open(tp, "w") as f:
+                f.write("test")
+            os.remove(tp)
+            return True
+        except OSError:
+            return False
+
+    def __init__(self, filepath="kl_diagnostics"):
+        filepath = os.path.abspath(filepath)
+        dir_path = os.path.dirname(filepath)
+        if not self._is_writable(dir_path):
+            os.makedirs(self._SAFE_FALLBACK, exist_ok=True)
+            filepath = os.path.join(self._SAFE_FALLBACK, os.path.basename(filepath))
+        self.filepath = filepath + ".csv"
+        file_exists   = os.path.isfile(self.filepath)
+        self.f        = open(self.filepath, "a", newline="")
+        self.writer   = csv.DictWriter(self.f, fieldnames=self._FIELDNAMES)
+        if not file_exists:
+            self.writer.writeheader()
+
+        # Track (episode, tls_id) pairs already written so resuming training
+        # (which replays episodes from a checkpoint) doesn't duplicate rows.
+        self._written_keys: set = set()
+        if file_exists:
+            try:
+                with open(self.filepath, "r") as _rf:
+                    _reader = csv.DictReader(_rf)
+                    for _row in _reader:
+                        try:
+                            self._written_keys.add(
+                                (int(float(_row["episode"])), _row["tls_id"]))
+                        except (KeyError, ValueError):
+                            pass
+            except Exception:
+                pass
+
+    def write_row(self, episode: int, tls_id: str, approx_kl: float,
+                  true_kl: float = 0.0, counts: "dict | None" = None):
+        key = (int(episode), tls_id)
+        if key in self._written_keys:
+            return  # skip duplicate (episode, tls_id) row on resume
+        self._written_keys.add(key)
+        counts = counts or {}
+        self.writer.writerow({
+            "episode":            int(episode),
+            "tls_id":             tls_id,
+            "approx_kl":          round(float(approx_kl), 6),
+            "true_kl":            round(float(true_kl), 6),
+            "kl_increased":       counts.get("increased", 0),
+            "kl_decreased":       counts.get("decreased", 0),
+            "kl_unchanged":       counts.get("unchanged", 0),
+            "kl_degenerate":      counts.get("degenerate", 0),
+            "consec_increases":   counts.get("consecutive_increases", 0),
+            "lr_pinned":          counts.get("is_lr_pinned", False),
+        })
+        self.f.flush()
+
+    def close(self):
+        self.f.close()
+
 
 class TrainingPlotter:
 
@@ -2328,14 +2425,18 @@ def export_comparison_excel(
     else:
         best_rl_ep_num = 0
     if _has_ev and "RL_EV_Avg_Wait" in df_full.columns:
-        ev_waits_all = df_full["RL_EV_Avg_Wait"].values
-        nonzero_mask = (ev_waits_all > 0)
-        if nonzero_mask.any():
-            ev_waits_masked = np.where(nonzero_mask, ev_waits_all, np.inf)
-            best_ev_idx = int(np.argmin(ev_waits_masked))
-            best_ev_ep_num = df_full.iloc[best_ev_idx]["Episode"]
-        else:
+        ev_waits_raw = df_full["RL_EV_Avg_Wait"].values
+        if ev_waits_raw is None or len(ev_waits_raw) == 0:
             best_ev_ep_num = 0
+        else:
+            ev_waits_all = np.array([v if v is not None else np.nan for v in ev_waits_raw], dtype=float)
+            nonzero_mask = (ev_waits_all > 0)
+            if nonzero_mask.any():
+                ev_waits_masked = np.where(nonzero_mask, ev_waits_all, np.inf)
+                best_ev_idx = int(np.argmin(ev_waits_masked))
+                best_ev_ep_num = df_full.iloc[best_ev_idx]["Episode"]
+            else:
+                best_ev_ep_num = 0
     else:
         best_ev_ep_num = 0
 

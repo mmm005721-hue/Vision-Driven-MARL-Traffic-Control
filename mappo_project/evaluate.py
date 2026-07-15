@@ -34,7 +34,7 @@ def run_evaluation(sim_file, save_dir, max_steps, gui, checkpoint="latest", dete
         "-c", sim_file,
         "--step-length", str(int(STEP_LENGTH)),
         "--no-step-log",
-        "--time-to-teleport", "-1",
+        "--time-to-teleport", "300"
         "--collision.action", "warn"
     ]
     

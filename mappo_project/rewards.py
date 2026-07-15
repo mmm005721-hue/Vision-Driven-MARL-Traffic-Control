@@ -4,7 +4,8 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 from .config import (
-    UNIFIED_BP_CAPACITY, QUEUE_CAPACITY, EV_PRIORITY_ENABLED, EV_ALPHA, GAMMA, REWARD_CLIP,
+    UNIFIED_BP_CAPACITY, QUEUE_CAPACITY, _QUEUE_CAPACITY_PER_TLS,
+    EV_PRIORITY_ENABLED, EV_ALPHA, GAMMA, REWARD_CLIP,
     UPSTREAM_LANES,
 )
 from .sumo_env import _lane_queue, _get_tls_queue_from_detectors, _get_tls_mean_wait, _STEP_CACHE
@@ -50,34 +51,23 @@ class BaseRewardFunction(ABC):
 
 
 class BackPressureReward(BaseRewardFunction):
-    """Back-Pressure reward with unified capacity + optional EV potential shaping.
+    """Back-Pressure reward with per-TLS capacity normalisation + optional EV potential shaping.
 
     Formula
     -------
-    r_i = -mean_{k} [ (q_in_k - q_out_k) / UNIFIED_BP_CAPACITY ]
+    r_i = -mean_{k} [ (q_in_k - q_out_k) / capacity(tls_id) ]
           + EV_ALPHA * (GAMMA * Phi(s') - Phi(s))   [when EV_PRIORITY_ENABLED]
 
-    Why unified capacity?
-    ----------------------
-    Previously each agent divided by its own ``_QUEUE_CAPACITY_PER_TLS``
-    (TL1->90, TL2->70, TL3/TL4->20).  A fixed queue of, say, 10 vehicles
-    produced a normalised pressure of 10/20 = 0.50 at TL3 but only
-    10/90 ≈ 0.11 at TL1 -- a 4.5× signal difference for the same physical
-    congestion.  This biases the shared critic and the GAT intent vectors
-    toward the small intersections and causes the PPO update to over-weight
-    TL3/TL4 gradients.
+    Per-TLS capacity
+    ----------------
+    Each intersection now divides by its own ``_QUEUE_CAPACITY_PER_TLS``
+    value (TL1->90, TL2->70, TL3/TL4->20), which reflects the actual
+    lane count and saturation flow of that intersection.  This prevents
+    TL1 (the largest intersection with 16 lanes) from producing reward
+    magnitudes ~4.5x larger than TL3/TL4 (8-10 lanes), which was the
+    primary cause of TL1 reward instability and gradient dominance.
 
-    Using the same constant for every agent (``UNIFIED_BP_CAPACITY``,
-    matching the network-wide ``QUEUE_CAPACITY`` default) puts all four
-    agents on a common scale.  The FixedTimeController.get_reward() uses
-    the same constant so that BP-Score comparisons in the UI and Excel
-    export remain apples-to-apples.
-
-    Note: ``qcap`` cancels algebraically when both q_in and q_out are
-    normalised by the same value, but the *absolute magnitude* of the
-    resulting pressure feeds the shared critic's value targets, the intent
-    vectors, and the logged reward -- so the scale still matters for
-    multi-agent coordination.
+    The fallback is ``UNIFIED_BP_CAPACITY`` (50.0) for any unknown TLS.
     """
 
     @property
@@ -93,7 +83,7 @@ class BackPressureReward(BaseRewardFunction):
         ev_phi_curr: float = 0.0,
         **kwargs,
     ) -> float:
-        qcap    = float(UNIFIED_BP_CAPACITY)
+        qcap    = float(_QUEUE_CAPACITY_PER_TLS.get(tls_id, UNIFIED_BP_CAPACITY))
         out_lanes = list(outgoing_lanes)
         n_pairs   = max(len(incoming_lanes), 1)
 
@@ -171,7 +161,7 @@ class MaxPressureReward(BaseRewardFunction):
 
     Formula
     -------
-    r_i = Σ_{m ∈ active_phase} (q_upstream_m - q_downstream_m) / UNIFIED_BP_CAPACITY
+    r_i = Σ_{m ∈ active_phase} (q_upstream_m - q_downstream_m) / capacity(tls_id)
           + EV_ALPHA * (GAMMA * Phi(s') - Phi(s))   [when EV_PRIORITY_ENABLED]
 
     Unlike BackPressureReward which pairs incoming/outgoing lanes in round-robin
@@ -185,6 +175,9 @@ class MaxPressureReward(BaseRewardFunction):
     (``action_idx``, ``action_phases``, ``phase_links``) so this class works
     with the existing ``MAPPOAgent.get_reward()`` signature.  Other reward
     functions simply ignore these extra arguments.
+
+    Per-TLS capacity: same as BackPressureReward — uses
+    ``_QUEUE_CAPACITY_PER_TLS`` with fallback to ``UNIFIED_BP_CAPACITY``.
     """
 
     @property
@@ -200,7 +193,7 @@ class MaxPressureReward(BaseRewardFunction):
         ev_phi_curr: float = 0.0,
         **kwargs,
     ) -> float:
-        qcap = float(UNIFIED_BP_CAPACITY)
+        qcap = float(_QUEUE_CAPACITY_PER_TLS.get(tls_id, UNIFIED_BP_CAPACITY))
 
         action_idx    = kwargs.get("action_idx", 0)
         phase_links   = kwargs.get("phase_links", {})
@@ -218,7 +211,13 @@ class MaxPressureReward(BaseRewardFunction):
             q_out = _lane_queue(out_lane) / qcap
             pressure += (q_in - q_out)
 
-        raw = pressure
+        # FIX-1 (sign error): raw = pressure was POSITIVE when upstream queue
+        # exceeded downstream queue, which *rewarded* the agent for choosing
+        # phases where pressure is high — the opposite of MaxPressure control
+        # (Varaiya 2013).  BackPressureReward uses raw = -(pressure/n_pairs)
+        # for the same reason.  Negate here so the agent is rewarded for
+        # *reducing* pressure (serving movements with high upstream queues).
+        raw = -pressure
 
         if EV_PRIORITY_ENABLED and (ev_phi_prev != 0.0 or ev_phi_curr != 0.0):
             shaping = EV_ALPHA * (GAMMA * ev_phi_curr - ev_phi_prev)

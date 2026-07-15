@@ -63,6 +63,12 @@ from .config import (
     _QUEUE_CAPACITY_PER_TLS, EV_PRIORITY_ENABLED, EV_BETA, EV_ALPHA,
     MIN_GREEN_STEPS, MIN_GREEN_TIME, STEP_LENGTH, REWARD_CLIP, V_FREE,
     BASE_PORT,
+    CLIP_MIN, CLIP_MAX, CLIP_DOWN, CLIP_UP,
+    KL_TARGET, KL_HIGH_MULT, KL_LOW_MULT,
+)
+from .kl_adaptive_lr import (
+    KLAdaptiveClipController,
+    compute_kl_divergence,
 )
 from .sumo_env import (
     _get_lanes_for_tls, _get_green_phases_and_links, _moving_stopped_counts,
@@ -92,6 +98,49 @@ __all__ = [
     "IPPOAgent",
     "IPPOCentralCritic",
 ]
+
+# Shared with agent.py's flag via the module-level import below is not
+# possible without a circular import, so IPPO keeps its own flag. Once
+# torch.compile/Triton is found to be broken on this machine, subsequent
+# IPPOAgent instances skip straight to eager mode instead of re-attempting
+# a doomed compile + warm-up on every intersection.
+_IPPO_COMPILE_BROKEN_ON_THIS_MACHINE = False
+
+
+def _ippo_try_compile_with_fallback(actor, critic, state_dim, device):
+    """
+    Same rationale as agent.py's _try_compile_with_fallback: torch.compile()
+    itself never raises (compilation is lazy), so the only way to actually
+    detect a broken Triton/WSL setup is to run a real forward pass through
+    the compiled module and catch the failure there, then fall back to
+    eager mode instead of letting it crash mid-training.
+    """
+    global _IPPO_COMPILE_BROKEN_ON_THIS_MACHINE
+    if _IPPO_COMPILE_BROKEN_ON_THIS_MACHINE:
+        return actor, critic
+
+    compiled_actor = torch.compile(actor, mode="default")
+    compiled_critic = torch.compile(critic, mode="default") if critic is not None else None
+
+    try:
+        with torch.no_grad():
+            dummy_state = torch.zeros(2, state_dim, device=device)
+            compiled_actor(dummy_state)
+            if compiled_critic is not None:
+                compiled_critic(dummy_state)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+        return compiled_actor, compiled_critic
+    except Exception as exc:
+        _IPPO_COMPILE_BROKEN_ON_THIS_MACHINE = True
+        print(f"[torch.compile] IPPO warm-up failed ({exc.__class__.__name__}: {exc}). "
+              f"Falling back to eager mode for this and all subsequent agents.",
+              flush=True)
+        try:
+            torch._dynamo.reset()
+        except Exception:
+            pass
+        return actor, critic
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -324,14 +373,19 @@ class IPPOAgent:
 
     _lane_length_cache: Dict[str, float] = {}
 
+    @property
+    def clip_ratio(self) -> float:
+        return self._clip_holder[0]
+
     def __init__(
         self,
-        tls_id:         str,
-        device:         torch.device,
-        critic_mode:    str                          = "local",
-        shared_critic:  "IPPOCentralCritic | None" = None,
-        reward_func:    "BaseRewardFunction | None"  = None,
-        ev_module:      "BaseEVPriorityModule | None" = None,
+        tls_id:              str,
+        device:              torch.device,
+        critic_mode:         str                          = "local",
+        shared_critic:       "IPPOCentralCritic | None" = None,
+        reward_func:         "BaseRewardFunction | None"  = None,
+        ev_module:           "BaseEVPriorityModule | None" = None,
+        use_adaptive_clip:   bool                         = True,
     ) -> None:
         assert critic_mode in ("local", "centralised"), (
             f"critic_mode must be 'local' or 'centralised', got '{critic_mode}'")
@@ -347,7 +401,9 @@ class IPPOAgent:
         # ── Hyperparameters (from config) ──────────────────────────────────
         self.gamma           = GAMMA
         self.gae_lambda      = GAE_LAMBDA
-        self.clip_ratio      = CLIP_RATIO
+        self._clip_holder    = [CLIP_RATIO]  # mutable container for adaptive clip control
+        self._use_adaptive_clip = use_adaptive_clip
+        self._clip_controller: "KLAdaptiveClipController | None" = None
         self.entropy_coeff   = ENTROPY_COEFF
         self.value_loss_coeff = VALUE_LOSS_COEFF
         self.n_epochs        = N_EPOCHS
@@ -408,12 +464,8 @@ class IPPOAgent:
 
         # torch.compile (Linux/Mac only — skipped on Windows)
         if self._use_cuda and platform.system() != "Windows":
-            try:
-                self.actor = torch.compile(self.actor, mode="default")
-                if self.critic is not None:
-                    self.critic = torch.compile(self.critic, mode="default")
-            except Exception:
-                pass
+            self.actor, self.critic = _ippo_try_compile_with_fallback(
+                self.actor, self.critic, self.state_dim, device)
 
         # Mixed-precision scaler
         self._scaler = (
@@ -484,6 +536,9 @@ class IPPOAgent:
             self._state_buf = torch.zeros(
                 1, self.state_dim, dtype=torch.float32, device=device)
             self._state_gpu = self._state_buf
+
+        # -- KL-Adaptive Clip controller --
+        self._setup_kl_clip_controller()
 
     # ──────────────────────────────────────────────────────────────────────
     # State extraction  (MUST match MAPPOAgent._get_state() exactly)
@@ -560,6 +615,28 @@ class IPPOAgent:
             )
 
         return np.array(vals, dtype=np.float32)
+
+    # ------------------------------------------------------------------
+    def _setup_kl_clip_controller(self) -> None:
+        """Wire the KLAdaptiveClipController to adjust clip_ratio based on KL.
+
+        Called once from ``__init__``.  When ``use_adaptive_clip=False``
+        the controller is left as ``None``.
+        """
+        if not self._use_adaptive_clip:
+            self._clip_controller = None
+            return
+        self._clip_controller = KLAdaptiveClipController(
+            clip_holder = self._clip_holder,
+            kl_target   = KL_TARGET,
+            clip_min    = CLIP_MIN,
+            clip_max    = CLIP_MAX,
+            high_mult   = KL_HIGH_MULT,
+            low_mult    = KL_LOW_MULT,
+            clip_down   = CLIP_DOWN,
+            clip_up     = CLIP_UP,
+            verbose     = False,
+        )
 
     # ──────────────────────────────────────────────────────────────────────
     # Action selection
@@ -788,6 +865,18 @@ class IPPOAgent:
                     self.actor_optimizer.step()
                     if self.critic_optimizer is not None:
                         self.critic_optimizer.step()
+
+                # ── KL-ADAPTIVE CLIP ────────────────────────────────────
+                if self._clip_controller is not None:
+                    with torch.no_grad():
+                        post_logits  = self.actor(s_t)
+                        post_log_pi  = torch.log_softmax(
+                            post_logits.float(), dim=-1)
+                        post_new_lp  = post_log_pi.gather(1, a_t).squeeze(1)
+                        batch_kl = compute_kl_divergence(
+                            olp_t.float(), post_new_lp)
+                    self._clip_controller.step(batch_kl, agent_id=self.tls_id)
+                # ── END KL-ADAPTIVE CLIP ────────────────────────────────
 
                 total_loss    += float(loss.item())
                 total_entropy += float(entropy.item())

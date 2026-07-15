@@ -99,6 +99,7 @@ from .intent_aggregators import GATIntentAggregator, FlatGATAggregator, MeanInte
 from .ev_priority import DefaultEVPriority, NoEVPriority
 
 from .training_loop_ippo import run_training_ippo
+from .training_loop_vanilla_ppo import run_training_vanilla_ppo
 
 __all__ = ['_build_global_intent_vec_worker', '_WorkerAgent', '_broadcast_worker_intents', '_run_episode_worker', '_train_agents_on_collected', 'run_training', '_run_training_sequential', '_run_training_parallel', 'main']
 
@@ -257,11 +258,11 @@ class _WorkerAgent:
     def get_reward(self) -> float:
         """Back-Pressure value under the fixed schedule.
 
-        Uses the same UNIFIED_BP_CAPACITY as MAPPOAgent.get_reward() so that
-        the 'FT BP-Score' column in the UI and Excel export is directly
+        Uses per-TLS capacity normalisation (same as MAPPOAgent / BackPressureReward)
+        so that the 'FT BP-Score' column in the UI and Excel export is directly
         comparable to the RL reward on a consistent scale.
         """
-        qcap = float(UNIFIED_BP_CAPACITY)
+        qcap = float(_QUEUE_CAPACITY_PER_TLS.get(self.tls_id, UNIFIED_BP_CAPACITY))
         out_lanes = list(self.outgoing_lanes)
         n_pairs   = max(len(self.incoming_lanes), 1)
 
@@ -471,15 +472,45 @@ def _train_agents_on_collected(agents: dict, all_results: list[dict],
             _orig_bs = None
 
         advantages, returns = ag.rollout_buffer.compute_gae()
-        loss, mean_entropy = ag.train_epoch(advantages, returns)
+        loss, mean_entropy, mean_kl = ag.train_epoch(advantages, returns)
         ag.rollout_buffer.clear()
         ag._update_gat_from_peers(agents)
         mean_losses[tls_id] = loss
 
-        if ag._actor_scheduler is not None:
-            ag._actor_scheduler.step()
-        if ag._critic_scheduler is not None:
-            ag._critic_scheduler.step()
+        # KL diagnostic: was previously computed inside train_epoch and
+        # discarded every episode. Surfacing it here answers directly
+        # whether the existing KLAdaptiveLRController is firing often
+        # (constraint genuinely binding) or rarely (instability has a
+        # different cause) -- see counts dict for the breakdown.
+        # NOTE: counts are cumulative since training start, not per-episode.
+        counts = getattr(ag, "last_kl_action_counts", None)
+        true_kl = getattr(ag, "last_true_kl", 0.0)
+        if counts is not None:
+            print(f"  [KL-DIAG] {tls_id}: mean_kl={mean_kl:.5f}  "
+                  f"true_kl={true_kl:.5f}  "
+                  f"target={KL_TARGET:.4f}  "
+                  f"consec_inc={counts.get('consecutive_increases', 0)}  "
+                  f"lr_pinned={counts.get('is_lr_pinned', False)}  "
+                  f"cumulative(degen={counts.get('degenerate', 0)}  "
+                  f"inc={counts['increased']}  "
+                  f"dec={counts['decreased']}  "
+                  f"unch={counts['unchanged']})", flush=True)
+
+        # FIX-4: Diagnostic entropy + true_kl per episode so we can verify
+        # the policy starts with high entropy (~ln(N_actions)) and true_kl
+        # moves in a reasonable range (0.001-0.02) instead of freezing at ~0.
+        _n_actions = getattr(ag, "action_dim", 8)
+        _expected_uniform_entropy = np.log(_n_actions) if _n_actions > 1 else 0.0
+        print(f"  [ENT-DIAG] {tls_id}: entropy={mean_entropy:.6f}  "
+              f"uniform_expected={_expected_uniform_entropy:.4f}  "
+              f"ratio={mean_entropy / max(_expected_uniform_entropy, 1e-8):.3f}  "
+              f"true_kl={true_kl:.6f}", flush=True)
+
+        # NOTE: CosineAnnealingLR .step() calls intentionally removed.
+        # The KL-adaptive controller (_kl_controller) is the sole authority
+        # on actor/critic LRs -- it adjusts param_groups['lr'] in-place
+        # during train_epoch().  Stepping the cosine schedulers here would
+        # overwrite those KL-driven values every episode.
         ag._check_entropy_collapse(mean_entropy)
 
         if _orig_bs is not None:
@@ -504,8 +535,12 @@ def run_training(
         aggregator_type:  str  = "gat",
         ev_priority_type: str  = "default",
         adaptive_lr:      bool = True,
+        adaptive_clip:    bool = True,
         seed_enable:      bool = False,
         base_seed:        int  = 42,
+        fixed_seed:       bool = False,
+        reset_lr:         bool = False,
+        cuda_dynamic:     bool = True,
 ):
     if not TRACI_AVAILABLE:
         raise RuntimeError("traci is not available.")
@@ -588,15 +623,18 @@ def run_training(
     if torch.cuda.is_available():
         device = torch.device("cuda")
         if seed_enable:
-            # Deterministic mode: guaranteed reproducibility at the cost of speed
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32       = False
             torch.backends.cudnn.benchmark        = False
             torch.backends.cudnn.deterministic    = True
             torch.use_deterministic_algorithms(True)
             os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+        elif not cuda_dynamic:
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32       = False
+            torch.backends.cudnn.benchmark        = False
+            torch.backends.cudnn.deterministic    = False
         else:
-            # Maximum throughput mode: non-deterministic but faster
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32       = True
             torch.backends.cudnn.benchmark        = True
@@ -643,6 +681,17 @@ def run_training(
           f"  clip={CLIP_RATIO}")
     print(f"{'='*70}\n")
 
+    # ── Seed before agent network initialisation ─────────────────────────
+    if seed_enable:
+        _seed_msg = f"  Seeding torch/numpy/random with base_seed={base_seed}"
+        random.seed(base_seed)
+        np.random.seed(base_seed)
+        torch.manual_seed(base_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed(base_seed)
+            torch.cuda.manual_seed_all(base_seed)
+        print(_seed_msg, flush=True)
+
     print("  Initialising agents (one-time SUMO bootstrap) ...")
     # Bootstrap run only reads network topology (TLS IDs, lane lists).
     _bootstrap_cmd = sumo_cmd
@@ -658,6 +707,7 @@ def run_training(
                     intent_aggregator=_intent_aggr,
                     ev_module=_ev_module,
                     use_adaptive_lr=adaptive_lr,
+                    use_adaptive_clip=adaptive_clip,
                 )
                 print(f"    Agent [{tls_id}]"
                       f"  state_dim={agents[tls_id].state_dim}"
@@ -782,6 +832,21 @@ def run_training(
     for ag in agents.values():
         ag.setup_lr_schedulers(n_episodes)
 
+    if reset_lr and resume_from is not None:
+        _init_actor_lr = LEARNING_RATE
+        _init_critic_lr = LEARNING_RATE
+        _init_gat_lr = 1e-4
+        for ag in agents.values():
+            for pg in ag.actor_optimizer.param_groups:
+                pg['lr'] = _init_actor_lr
+            for pg in ag.critic_optimizer.param_groups:
+                pg['lr'] = _init_critic_lr
+            if hasattr(ag, 'gat_optimizer') and ag.gat_optimizer is not None:
+                for pg in ag.gat_optimizer.param_groups:
+                    pg['lr'] = _init_gat_lr
+        print(f"  [LR-RESET] All optimizers reset to initial LR "
+              f"(actor/critic={_init_actor_lr}, gat={_init_gat_lr})", flush=True)
+
     print(f"  {len(agents)} agent(s) ready. Starting training ({mode_label}) ...\n")
 
     # -- Rich UI ---------------------------------------------------------------
@@ -804,7 +869,12 @@ def run_training(
                 print(f"  [FixedTime] {e}")
 
 
-    # Seed removed -- FT baseline runs once with SUMO's random seed.
+    # Build a seed-aware command for the FT baseline so that, when
+    # fixed_seed=True, the Fixed-Time comparison is also reproducible.
+    if fixed_seed and seed_enable:
+        _ft_sumo_cmd = sumo_cmd + ["--seed", str(base_seed)]
+    else:
+        _ft_sumo_cmd = sumo_cmd
 
     _cached_fx_result: dict = {}
     _fx_cache_path = os.path.join(save_dir, "checkpoints", "fixed_time_baseline.json")
@@ -836,14 +906,17 @@ def run_training(
                 _cached_fx_result = {}
 
         if not _loaded_from_disk:
-            print(f"  [FixedTime] Running baseline (random seed) …", flush=True)
+            _ft_seed_label = (f"seed={base_seed} (fixed)"
+                              if fixed_seed else "random seed")
+            print(f"  [FixedTime] Running baseline ({_ft_seed_label}) …",
+                  flush=True)
             _fx_port_run = BASE_PORT + 700
 
 
             _seed_results: list[dict] = []
             try:
                 _sr = _run_fixed_time_episode(
-                    sumo_cmd, _fx_steps, _fx_port_run, fixed_controllers)
+                    _ft_sumo_cmd, _fx_steps, _fx_port_run, fixed_controllers)
                 _seed_results.append(_sr)
                 _sr_tls = {k: v for k, v in _sr.items() if not k.startswith("__")}
                 _sr_q   = {tl: float(np.mean(d["queues"])) if d["queues"] else 0.0
@@ -1184,10 +1257,15 @@ def run_training(
                       "baseline_is_cached"],
     )
 
+    # KL diagnostics -- one row per (episode, tls_id): mean_kl + cumulative
+    # KLAdaptiveLRController action counts. Purely diagnostic, does not
+    # affect training. See KLDiagnosticsWriter in visualization.py.
+    kl_writer = KLDiagnosticsWriter(os.path.join(save_dir, "kl_diagnostics"))
+
     proc_ref = [None]
     ckpt     = CheckpointManager(save_dir)
     ckpt.register(agents, plotter,
-                  [reward_writer, queue_writer, wait_writer, loss_writer, emissions_writer],
+                  [reward_writer, queue_writer, wait_writer, loss_writer, emissions_writer, kl_writer],
                   proc_ref)
 
     # -- Episode Auto-Saver ------------------------------------------------
@@ -1195,7 +1273,7 @@ def run_training(
         save_dir      = save_dir,
         agents        = agents,
         plotter       = plotter,
-        writers       = [reward_writer, queue_writer, wait_writer, loss_writer, emissions_writer],
+        writers       = [reward_writer, queue_writer, wait_writer, loss_writer, emissions_writer, kl_writer],
         rl_history    = rl_history,
         fixed_history = fixed_history,
         onnx_export_interval  = 20,
@@ -1224,6 +1302,8 @@ def run_training(
                 auto_saver=auto_saver,
                 emissions_writer=emissions_writer,
                 seed_enable=seed_enable, base_seed=base_seed,
+                fixed_seed=fixed_seed,
+                step_interval=_STEP_INTERVAL,
             )
         else:
             _run_training_sequential(
@@ -1239,6 +1319,8 @@ def run_training(
                 auto_saver=auto_saver,
                 emissions_writer=emissions_writer,
                 seed_enable=seed_enable, base_seed=base_seed,
+                fixed_seed=fixed_seed,
+                kl_writer=kl_writer,
             )
 
     except Exception as exc:
@@ -1320,6 +1402,8 @@ def _run_training_sequential(
     rich_ui=None, auto_saver=None,
     emissions_writer=None,
     seed_enable=False, base_seed=42,
+    fixed_seed=False,
+    kl_writer=None,
 ):
     _ui = rich_ui  # shorthand
 
@@ -1357,7 +1441,7 @@ def _run_training_sequential(
         ep_port = BASE_PORT + (ep % 500) + 1
 
         if seed_enable:
-            ep_seed_val = base_seed + ep
+            ep_seed_val = base_seed if fixed_seed else base_seed + ep
             random.seed(ep_seed_val)
             np.random.seed(ep_seed_val)
             torch.manual_seed(ep_seed_val)
@@ -1365,7 +1449,8 @@ def _run_training_sequential(
                 torch.cuda.manual_seed(ep_seed_val)
                 torch.cuda.manual_seed_all(ep_seed_val)
             _ep_sumo_cmd = sumo_cmd + ["--seed", str(ep_seed_val)]
-            _log(f"[Ep {ep}] Deterministic seed = {ep_seed_val}")
+            _log(f"[Ep {ep}] Deterministic seed = {ep_seed_val}"
+                 + (" (fixed)" if fixed_seed else f" (base+ep={base_seed}+{ep})"))
         else:
             _ep_sumo_cmd = sumo_cmd
             _log(f"[Ep {ep}] Starting SUMO on port {ep_port} (random seed) …")
@@ -1562,7 +1647,40 @@ def _run_training_sequential(
                 ep_reward[tl] = ep_queue[tl] = ep_wait[tl] = ep_loss[tl] = 0.0
                 ep_queue_peak[tl] = ep_wait_p95[tl] = 0.0
 
+            # KL diagnostics (MAPPO+HierGAT only): true_kl
+            # (agent.last_true_kl) is the full distributional KL from logits
+            # that actually drives KLAdaptiveLRController and the clip
+            # controller (see agent.py train_epoch()). approx_kl
+            # (agent.last_mean_kl) is the sample-based PPO estimator
+            # (mean(old_lp − new_lp)) kept for diagnostic comparison only.
+            # The old comment claiming the reverse was stale — it predated
+            # the FIX-2 switch to batch_true_kl as the controller signal.
+            # getattr guards keep this safe for any agent type that lacks
+            # these attributes (e.g. IPPO agents, which don't track them).
+            if kl_writer is not None and agent is not None:
+                _approx_kl = getattr(agent, "last_mean_kl", None)
+                if _approx_kl is not None:
+                    kl_writer.write_row(
+                        episode=ep, tls_id=tl,
+                        approx_kl=_approx_kl,
+                        true_kl=getattr(agent, "last_true_kl", 0.0),
+                        counts=getattr(agent, "last_kl_action_counts", None))
+
         ep_duration_ms = time.time() * 1000.0 - _ep_start_ms
+
+        # ── FIX-C: Per-TLS reward normalisation diagnostic ────────────────
+        # Print raw queue / capacity / normalised reward every 50 episodes
+        # so we can verify that per-TLS capacity scaling is working
+        # (TL1:90, TL2:70, TL3:20, TL4:20) and rewards are on comparable
+        # magnitudes across intersections.
+        if ep % 50 == 0 or ep == n_episodes - 1:
+            _cap = _QUEUE_CAPACITY_PER_TLS
+            for tl in INTERSECTIONS:
+                _raw_q = ep_queue.get(tl, 0.0)
+                _cap_v = _cap.get(tl, UNIFIED_BP_CAPACITY)
+                _raw_r = ep_reward.get(tl, 0.0)
+                _log(f"    {tl}: raw_queue={_raw_q:.1f}  capacity={_cap_v:.0f}  reward={_raw_r:+.4f}",
+                     style="dim white")
 
         plotter.record(ep, ep_reward, ep_queue, ep_wait, ep_loss,
                        ep_duration_ms=ep_duration_ms)
@@ -1614,9 +1732,13 @@ def _run_training_sequential(
         if (fixed_controllers and
                 (ep % FT_REFRESH_INTERVAL == 0) and
                 ep > 0):   # ep==0 already run at startup; skip to avoid duplicate
-            # No fixed seed -- FT refresh uses random seed each time
-            _refresh_cmd  = sumo_cmd
-            _log(f"[Ep {ep}] Refreshing Fixed-Time baseline (random seed)…")
+            _ft_seed_label = (f"seed={base_seed} (fixed)"
+                              if fixed_seed else "random seed")
+            if fixed_seed and seed_enable:
+                _refresh_cmd = sumo_cmd + ["--seed", str(base_seed)]
+            else:
+                _refresh_cmd = sumo_cmd
+            _log(f"[Ep {ep}] Refreshing Fixed-Time baseline ({_ft_seed_label})…")
             try:
                 _fx_port_refresh = BASE_PORT + 701
                 _run_result_refresh = _run_fixed_time_episode(
@@ -1749,6 +1871,8 @@ def _run_training_parallel(
     rich_ui=None, auto_saver=None,
     emissions_writer=None,
     seed_enable=False, base_seed=42,
+    fixed_seed=False,
+    step_interval=25,
 ):
     """
     Thin wrapper: run episodes in sequential batches of n_workers,
@@ -1786,6 +1910,8 @@ def _run_training_parallel(
 
         for w_idx, ep in enumerate(batch_eps):
             ckpt.update_episode(ep)
+            if _ui:
+                _ui.begin_episode(ep)
             ep_port = ep_port_base + w_idx
             _par_ep_start_ms = time.time() * 1000.0
 
@@ -1801,7 +1927,7 @@ def _run_training_parallel(
 
             try:
                 if seed_enable:
-                    ep_seed_val = base_seed + ep
+                    ep_seed_val = base_seed if fixed_seed else base_seed + ep
                     random.seed(ep_seed_val)
                     np.random.seed(ep_seed_val)
                     torch.manual_seed(ep_seed_val)
@@ -1810,7 +1936,8 @@ def _run_training_parallel(
                         torch.cuda.manual_seed_all(ep_seed_val)
                     _ep_sumo_cmd = sumo_cmd + ["--seed", str(ep_seed_val)]
                     batch_ep_seeds.append(ep_seed_val)
-                    _log(f"[Ep {ep}] Deterministic seed = {ep_seed_val}")
+                    _log(f"[Ep {ep}] Deterministic seed = {ep_seed_val}"
+                         + (" (fixed)" if fixed_seed else f" (base+ep={base_seed}+{ep})"))
                 else:
                     ep_seed_val = None
                     batch_ep_seeds.append(None)
@@ -1840,6 +1967,9 @@ def _run_training_parallel(
                     if step % 50 == 0:
                         if traci.simulation.getMinExpectedNumber() == 0:
                             break
+                    if step % step_interval == 0:
+                        if _ui:
+                            _ui.update_step(step)
                     _subscribe_vehicles_bulk()
                     _STEP_CACHE.clear()
                     _broadcast_intents(agents)
@@ -1961,6 +2091,16 @@ def _run_training_parallel(
             _ep_dur  = batch_ep_dur_ms[w_idx]  if w_idx < len(batch_ep_dur_ms)  else 0.0
             _ep_seed = None
 
+            # ── FIX-C: Per-TLS reward normalisation diagnostic (parallel) ──
+            if ep % 50 == 0 or ep == n_episodes - 1:
+                _cap = _QUEUE_CAPACITY_PER_TLS
+                for tl in INTERSECTIONS:
+                    _raw_q = ep_queue.get(tl, 0.0)
+                    _cap_v = _cap.get(tl, UNIFIED_BP_CAPACITY)
+                    _raw_r = ep_reward.get(tl, 0.0)
+                    _log(f"    {tl}: raw_queue={_raw_q:.1f}  capacity={_cap_v:.0f}  reward={_raw_r:+.4f}",
+                         style="dim white")
+
             plotter.record(ep, ep_reward, ep_queue, ep_wait, ep_loss, ep_duration_ms=_ep_dur)
             reward_writer.write_row({"episode": ep, **ep_reward,
                                      "ep_duration_ms": round(_ep_dur, 1),
@@ -2004,11 +2144,16 @@ def _run_training_parallel(
             if (fixed_controllers and
                     (ep % FT_REFRESH_INTERVAL == 0) and
                     ep > 0):
-                # No fixed seed -- parallel FT refresh uses random seed
+                _ft_seed_label_p = (f"seed={base_seed} (fixed)"
+                                    if fixed_seed else "random seed")
+                if fixed_seed and seed_enable:
+                    _par_ft_cmd = sumo_cmd + ["--seed", str(base_seed)]
+                else:
+                    _par_ft_cmd = sumo_cmd
                 try:
                     _fx_port_par = BASE_PORT + 702
                     _run_result_par = _run_fixed_time_episode(
-                        max(900, sim_max_steps),
+                        _par_ft_cmd, max(900, sim_max_steps),
                         _fx_port_par, fixed_controllers)
                     cached_fx_result = {}
                     for _tl in [k for k in _run_result_par if not k.startswith("__")]:
@@ -2020,7 +2165,7 @@ def _run_training_parallel(
                     cached_fx_result["__nox_total"]      = _run_result_par.get("__nox_total",  0.0)
                     cached_fx_result["__fuel_total"]     = _run_result_par.get("__fuel_total", 0.0)
                     cached_fx_result["__ft_baseline_ep"]   = ep
-                    _log(f"[Ep {ep}] Fixed-Time baseline refreshed ")
+                    _log(f"[Ep {ep}] Fixed-Time baseline refreshed ({_ft_seed_label_p})")
                 except Exception as _ref_e:
                     _log(f"[Ep {ep}] WARNING: FT refresh failed (parallel): {_ref_e}")
 
@@ -2175,17 +2320,30 @@ def main():
             "Use --no-adaptive_lr for fixed LRs throughout training."
         ),
     )
+    parser.add_argument(
+        "--adaptive_clip",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable KL-adaptive clip ratio controller (default: on). "
+            "When enabled, the PPO clip ratio is scaled up or down "
+            "after every mini-batch based on observed KL divergence. "
+            "High KL -> tighter clipping; low KL -> looser clipping. "
+            "Use --no-adaptive_clip for fixed clip ratio throughout training."
+        ),
+    )
 
     # ── Algorithm selector ─────────────────────────────────────────────
     parser.add_argument(
         "--algorithm",
-        choices=["mappo_gat", "flat_gat", "ippo"],
+        choices=["mappo_gat", "flat_gat", "ippo", "vanilla_ppo"],
         default="mappo_gat",
         help=(
             "Training algorithm: "
             "mappo_gat (default) — full MAPPO+HierGAT intent sharing; "
             "flat_gat — MAPPO+GAT without the hierarchical architecture (single-level GATConv over all agents); "
-            "ippo — independent PPO without intent sharing (baseline)"
+            "ippo — independent PPO without intent sharing (baseline); "
+            "vanilla_ppo — absolute simple single-agent vanilla PPO (simplest baseline)"
         ),
     )
 
@@ -2199,6 +2357,35 @@ def main():
     parser.add_argument(
         "--base_seed", type=int, default=42,
         help="Base seed for deterministic seeding (used when --seed_enable is set) (default: 42)",
+    )
+    parser.add_argument(
+        "--fixed_seed",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Use the same seed for every episode (default: disabled). "
+            "When enabled, --base_seed is used directly as the seed for all "
+            "episodes and SUMO, ensuring fully reproducible runs. "
+            "When disabled with --seed_enable, the seed increments per episode "
+            "(base_seed + ep). Ignored when --seed_enable is not set."
+        ),
+    )
+
+    # ── CUDA / performance ────────────────────────────────────
+    parser.add_argument(
+        "--cuda_dynamic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable CUDA dynamic optimisations (cudnn.benchmark, TF32). "
+             "Disable for stable/debug runs. (default: enabled)",
+    )
+
+    # ── Resume behaviour ──────────────────────────────────────
+    parser.add_argument(
+        "--reset_lr",
+        action="store_true",
+        default=False,
+        help="Reset learning rate to initial value when resuming from a checkpoint",
     )
 
     # ── IPPO specific ─────────────────────────────────────────
@@ -2214,6 +2401,17 @@ def main():
     )
 
     args = parser.parse_args()
+
+    # --fixed_seed implies --seed_enable: a user requesting a fixed seed
+    # clearly wants reproducible seeding, so enable it automatically.
+    if args.fixed_seed and not args.seed_enable:
+        args.seed_enable = True
+        print("[INFO] --fixed_seed implies --seed_enable; "
+              "enabling deterministic seeding.", flush=True)
+
+    # ── Fix PYTHONHASHSEED before any hash-based data structures ───
+    if args.seed_enable:
+        os.environ.setdefault("PYTHONHASHSEED", str(args.base_seed))
 
     # ── Dispatch ────────────────────────────────────────────────────────
     if args.algorithm == "ippo":
@@ -2241,8 +2439,37 @@ def main():
             reward_type       = args.reward,
             ev_priority_type  = args.ev_priority,
             critic_mode       = args.ippo_critic,
+            adaptive_clip     = args.adaptive_clip,
             seed_enable       = args.seed_enable,
             base_seed         = args.base_seed,
+            fixed_seed        = args.fixed_seed,
+            reset_lr          = args.reset_lr,
+            cuda_dynamic      = args.cuda_dynamic,
+        )
+    elif args.algorithm == "vanilla_ppo":
+        import re as _re
+        _base_name = os.path.basename(args.save_dir.rstrip("/\\"))
+        _already_vpp = bool(_re.search(r"(?:^|_)vanilla_ppo(?:_|$)", _base_name))
+        _vpp_save_dir = (args.save_dir if _already_vpp
+                         else args.save_dir.rstrip("/\\") + "_vanilla_ppo")
+        print(f"[INFO] Algorithm: Vanilla PPO  (save_dir={_vpp_save_dir})",
+              flush=True)
+        run_training_vanilla_ppo(
+            sim_file          = args.sim_file,
+            n_episodes        = args.n_episodes,
+            sim_max_steps     = args.max_steps,
+            gui               = args.gui,
+            save_dir          = _vpp_save_dir,
+            resume_from       = args.resume_from,
+            n_workers         = args.n_workers,
+            save_every        = args.save_every,
+            reward_type       = args.reward,
+            ev_priority_type  = args.ev_priority,
+            seed_enable       = args.seed_enable,
+            base_seed         = args.base_seed,
+            fixed_seed        = args.fixed_seed,
+            reset_lr          = args.reset_lr,
+            cuda_dynamic      = args.cuda_dynamic,
         )
     elif args.algorithm == "flat_gat":
         # [FLAT-GAT] Full MAPPO+GAT pipeline with a single-level GATConv
@@ -2270,8 +2497,12 @@ def main():
             aggregator_type  = "flat_gat",   # always flat; ignores --aggregator
             ev_priority_type = args.ev_priority,
             adaptive_lr      = args.adaptive_lr,
+            adaptive_clip    = args.adaptive_clip,
             seed_enable      = args.seed_enable,
             base_seed        = args.base_seed,
+            fixed_seed       = args.fixed_seed,
+            reset_lr         = args.reset_lr,
+            cuda_dynamic     = args.cuda_dynamic,
         )
     else:
         # [UNCHANGED] MAPPO+HierGAT — identical to the original main()
@@ -2290,6 +2521,13 @@ def main():
             aggregator_type      = args.aggregator,
             ev_priority_type     = args.ev_priority,
             adaptive_lr          = args.adaptive_lr,
+            adaptive_clip        = args.adaptive_clip,
             seed_enable          = args.seed_enable,
             base_seed            = args.base_seed,
+            fixed_seed           = args.fixed_seed,
+            reset_lr             = args.reset_lr,
+            cuda_dynamic         = args.cuda_dynamic,
         )
+
+if __name__ == "__main__":
+    main()

@@ -173,7 +173,7 @@ KL_ACTOR_LR  = 3e-4   # policy head (medium LR)
 KL_CRITIC_LR = 1e-3   # centralized critic (higher LR)
 KL_GAT_LR    = 1e-4   # GAT / intent-aggregator layers (lower LR)
 # KL target and LR clamp bounds
-KL_TARGET    = 0.02   # desired KL divergence per PPO update step
+KL_TARGET    = 0.01   # FIX-2c: lowered from 0.02 — true_kl (full distributional) is typically smaller than approx_kl
 KL_LR_MIN    = 1e-5   # absolute lower bound on any LR
 KL_LR_MAX    = 5e-4   # absolute upper bound on any LR
 # Adjustment thresholds and multipliers
@@ -181,6 +181,11 @@ KL_HIGH_MULT = 1.5    # KL > KL_TARGET * this  → reduce LR
 KL_LOW_MULT  = 0.5    # KL < KL_TARGET * this  → increase LR
 KL_LR_DOWN   = 0.7    # multiply LR by this when KL is too high
 KL_LR_UP     = 1.3    # multiply LR by this when KL is too low
+# KL-adaptive clip-ratio thresholds and multipliers
+CLIP_MIN     = 0.05   # absolute lower bound on clip ratio
+CLIP_MAX     = 0.4    # absolute upper bound on clip ratio
+CLIP_DOWN    = 0.8    # multiply clip by this when KL is too high
+CLIP_UP      = 1.2    # multiply clip by this when KL is too low
 sys.path.append(os.path.join(os.environ.get("SUMO_HOME", "/usr/share/sumo"), "tools"))
 warnings.filterwarnings("ignore", message=".*getAllProgramLogics.*", category=UserWarning)
 warnings.filterwarnings("ignore", message=".*dynamic_axes.*", category=UserWarning)
@@ -240,6 +245,13 @@ GAE_LAMBDA       = 0.95
 LEARNING_RATE    = 3e-4
 ENTROPY_COEFF    = 0.01
 VALUE_LOSS_COEFF = 0.5
+
+# INTENT-CONSISTENCY: auxiliary loss giving the actor's intent_head a direct
+# gradient signal from the centralized critic (see train_epoch in agent.py).
+# Without this term, new_intent is only shaped indirectly through the
+# aggregator/neighbor path -- nothing in the loss ever asks "was THIS
+# agent's intent useful for the joint value estimate?".
+INTENT_CONSISTENCY_COEFF = 0.1
 CLIP_RATIO       = 0.2
 BATCH_SIZE       = 64
 MEMORY_CAPACITY  = 1800
@@ -410,4 +422,4 @@ XML_FCD_FILE           = "fcd.xml"
 XML_VALIDATION_REL_TOL = 0.05    # 5% relative tolerance for TraCI-vs-XML checks
 XML_VALIDATION_ABS_TOL = 1.0     # absolute floor tolerance (mg / count units)
 
-__all__ = ['_EP_STATS', '_emission_tracker', '_active_evs', '_ev_wait_tracker', '_ALL_SUBSCRIBED_LANES', '_ALL_SUBSCRIBED_DETECTORS', '_SUBSCRIPTION_VARS', '_DETECTOR_SUB_VARS', '_V_FREE_OVER_KJAM', '_TLS_LANE_COUNTS', '_QUEUE_CAPACITY_PER_TLS', '_TL_COLORS', '_TL_FILL', '_TL_GLOW', '_cuda_available_early', 'GAT_HEADS', 'GAT_DROPOUT', 'GAT_LR', 'UPSTREAM_LANES', 'DOWNSTREAM_LANES', 'INTERSECTIONS', 'TLS_DETECTOR_MAP', 'LANE_DETECTOR_MAP', 'NEIGHBOR_MAP', 'LOCAL_CLUSTERS', 'GATEWAY_NODE', 'CLUSTER_OF', 'TOTAL_STEPS', 'GAMMA', 'GAE_LAMBDA', 'LEARNING_RATE', 'ENTROPY_COEFF', 'VALUE_LOSS_COEFF', 'CLIP_RATIO', 'BATCH_SIZE', 'MEMORY_CAPACITY', 'N_EPOCHS', 'HIDDEN_DIM', 'LAMBDA', 'STEP_LENGTH', 'MIN_GREEN_TIME', 'MIN_GREEN_STEPS', 'REWARD_CLIP', 'EV_PRIORITY_ENABLED', 'EV_BETA', 'EV_ALPHA', 'EV_CLASSES', 'EV_TYPE_KEYWORDS', 'QUEUE_CAPACITY', 'UNIFIED_BP_CAPACITY', 'INTENT_SHARING_DIM', 'INTENT_COMM_RANGE', 'GAT_UPDATE_INTERVAL', 'BASE_PORT', 'STOPPED_SPEED_THRESHOLD', 'V_FREE', 'K_JAM', 'FIXED_TIME_PLANS', 'KL_ACTOR_LR', 'KL_CRITIC_LR', 'KL_GAT_LR', 'KL_TARGET', 'KL_LR_MIN', 'KL_LR_MAX', 'KL_HIGH_MULT', 'KL_LOW_MULT', 'KL_LR_DOWN', 'KL_LR_UP', 'ENABLE_XML_VALIDATION', 'XML_OUTPUT_DIR', 'XML_TRIPINFO_FILE', 'XML_EMISSIONS_FILE', 'XML_FCD_FILE', 'XML_VALIDATION_REL_TOL', 'XML_VALIDATION_ABS_TOL']
+__all__ = ['_EP_STATS', '_emission_tracker', '_active_evs', '_ev_wait_tracker', '_ALL_SUBSCRIBED_LANES', '_ALL_SUBSCRIBED_DETECTORS', '_SUBSCRIPTION_VARS', '_DETECTOR_SUB_VARS', '_V_FREE_OVER_KJAM', '_TLS_LANE_COUNTS', '_QUEUE_CAPACITY_PER_TLS', '_TL_COLORS', '_TL_FILL', '_TL_GLOW', '_cuda_available_early', 'GAT_HEADS', 'GAT_DROPOUT', 'GAT_LR', 'UPSTREAM_LANES', 'DOWNSTREAM_LANES', 'INTERSECTIONS', 'TLS_DETECTOR_MAP', 'LANE_DETECTOR_MAP', 'NEIGHBOR_MAP', 'LOCAL_CLUSTERS', 'GATEWAY_NODE', 'CLUSTER_OF', 'TOTAL_STEPS', 'GAMMA', 'GAE_LAMBDA', 'LEARNING_RATE', 'ENTROPY_COEFF', 'VALUE_LOSS_COEFF', 'CLIP_RATIO', 'BATCH_SIZE', 'MEMORY_CAPACITY', 'N_EPOCHS', 'HIDDEN_DIM', 'LAMBDA', 'STEP_LENGTH', 'MIN_GREEN_TIME', 'MIN_GREEN_STEPS', 'REWARD_CLIP', 'EV_PRIORITY_ENABLED', 'EV_BETA', 'EV_ALPHA', 'EV_CLASSES', 'EV_TYPE_KEYWORDS', 'QUEUE_CAPACITY', 'UNIFIED_BP_CAPACITY', 'INTENT_SHARING_DIM', 'INTENT_COMM_RANGE', 'GAT_UPDATE_INTERVAL', 'INTENT_CONSISTENCY_COEFF', 'BASE_PORT', 'STOPPED_SPEED_THRESHOLD', 'V_FREE', 'K_JAM', 'FIXED_TIME_PLANS', 'KL_ACTOR_LR', 'KL_CRITIC_LR', 'KL_GAT_LR', 'KL_TARGET', 'KL_LR_MIN', 'KL_LR_MAX', 'KL_HIGH_MULT', 'KL_LOW_MULT', 'KL_LR_DOWN', 'KL_LR_UP', 'CLIP_MIN', 'CLIP_MAX', 'CLIP_DOWN', 'CLIP_UP', 'ENABLE_XML_VALIDATION', 'XML_OUTPUT_DIR', 'XML_TRIPINFO_FILE', 'XML_EMISSIONS_FILE', 'XML_FCD_FILE', 'XML_VALIDATION_REL_TOL', 'XML_VALIDATION_ABS_TOL']

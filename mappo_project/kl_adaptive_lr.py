@@ -10,7 +10,7 @@ Default hyperparameters (matching requirements):
     actor_lr   = 3e-4   (policy head)
     critic_lr  = 1e-3   (centralized critic)
     gat_lr     = 1e-4   (GAT / intent-aggregator layers)
-    kl_target  = 0.02   (desired per-update KL)
+    kl_target  = 0.01   (desired per-update KL)
     lr_min     = 1e-5
     lr_max     = 5e-4
 
@@ -18,6 +18,15 @@ Adjustment rule (standard adaptive-KL):
     KL > 1.5 * kl_target  →  lr *= 0.7   (policy drifting too far)
     KL < 0.5 * kl_target  →  lr *= 1.3   (policy changing too little)
     otherwise              →  lr unchanged
+
+Safeguards against runaway LR inflation (FIX-3):
+    1. Degenerate guard:  KL ≤ 0.0 or NaN → skip (policy saturated or
+       numerical issue).
+    2. Deadband floor:    KL < kl_floor (default 1e-4) → "unchanged".
+       Below this the estimator has no meaningful resolution.
+    3. Consecutive cap:   After max_consecutive_increases (default 3)
+       "increased" actions in a row without an intervening decrease/
+       unchanged, refuse further increases.
 
 Usage (inside MAPPOAgent / train_epoch)
 ---------------------------------------
@@ -68,7 +77,7 @@ import torch.optim as optim
 # ---------------------------------------------------------------------------
 # Default hyperparameters
 # ---------------------------------------------------------------------------
-KL_TARGET_DEFAULT   = 0.02
+KL_TARGET_DEFAULT   = 0.01   # FIX-2b: lowered from 0.02 — true_kl (full distributional) is typically smaller than the old approx_kl estimator, so a lower target keeps the controller from always firing "too low"
 ACTOR_LR_DEFAULT    = 3e-4
 CRITIC_LR_DEFAULT   = 1e-3
 GAT_LR_DEFAULT      = 1e-4
@@ -80,6 +89,23 @@ KL_HIGH_THRESHOLD   = 1.5   # KL > kl_target * this  →  reduce lr
 KL_LOW_THRESHOLD    = 0.5   # KL < kl_target * this  →  increase lr
 LR_DECREASE_FACTOR  = 0.7
 LR_INCREASE_FACTOR  = 1.3
+
+# Deadband floor: KL values below this are treated as "unchanged" rather
+# than "too low."  At 1e-4, this is 1% of kl_target=0.01 — well below the
+# KL_LOW_THRESHOLD band (0.005) but above floating-point noise and genuine
+# saturation artifacts.  Rationale: for a discrete policy with ~4-8 actions,
+# KL < 1e-4 means the per-step probability shift is < 0.01% — the
+# estimator has no meaningful resolution here, and treating it as "too
+# low" would trigger unbounded LR increases.
+KL_FLOOR_DEFAULT    = 1e-4
+
+# Safety cap on consecutive LR increases.  After this many "increased"
+# actions in a row without a "decreased" or "unchanged" event, the
+# controller refuses to increase further until the counter resets.
+# With increase_factor=1.3,3 consecutive increases ≈ 2.2x the base LR,
+# which for actor_lr=3e-4 already exceeds lr_max=5e-4 after clamping —
+# so3 is effectively the ceiling before the controller becomes inert.
+MAX_CONSEC_INCREASES_DEFAULT = 3
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +183,18 @@ class KLAdaptiveLRController:
     mini-batch update call `controller.step(kl)` to let the controller
     check whether the KL is within the target band and scale LRs if not.
 
+    Three safeguards prevent runaway LR inflation when the policy
+    converges to a near-deterministic (saturated) distribution:
+
+    1. Degenerate guard:  KL ≤ 0.0 or NaN → skip (policy has fully
+       saturated or a numerical issue occurred).
+    2. Deadband floor:    KL < kl_floor (default 1e-4) → "unchanged".
+       Below this threshold the estimator has no meaningful resolution
+       to distinguish genuine convergence from measurement noise.
+    3. Consecutive cap:   After max_consecutive_increases (default 3)
+       "increased" actions in a row without an intervening
+       "decreased"/"unchanged", refuse further increases.
+
     Parameters
     ----------
     optimizers : list of (optimizer, group_indices) tuples
@@ -171,6 +209,11 @@ class KLAdaptiveLRController:
         Multiplier when KL is too high (< 1.0).
     increase_factor : float
         Multiplier when KL is too low (> 1.0).
+    kl_floor : float
+        Deadband floor.  KL values below this are treated as "unchanged"
+        rather than "too low."
+    max_consecutive_increases : int
+        Hard cap on how many times "increased" can fire in a row.
     verbose : bool
         Print a message whenever the LR is adjusted.
     """
@@ -178,12 +221,14 @@ class KLAdaptiveLRController:
     def __init__(
         self,
         optimizers: List[Tuple[optim.Optimizer, Optional[List[int]]]],
-        kl_target:       float = KL_TARGET_DEFAULT,
-        lr_min:          float = LR_MIN,
-        lr_max:          float = LR_MAX,
-        decrease_factor: float = LR_DECREASE_FACTOR,
-        increase_factor: float = LR_INCREASE_FACTOR,
-        verbose:         bool  = False,
+        kl_target:                  float = KL_TARGET_DEFAULT,
+        lr_min:                     float = LR_MIN,
+        lr_max:                     float = LR_MAX,
+        decrease_factor:            float = LR_DECREASE_FACTOR,
+        increase_factor:            float = LR_INCREASE_FACTOR,
+        kl_floor:                   float = KL_FLOOR_DEFAULT,
+        max_consecutive_increases:  int   = MAX_CONSEC_INCREASES_DEFAULT,
+        verbose:                    bool  = False,
     ):
         self.optimizers      = optimizers
         self.kl_target       = kl_target
@@ -191,6 +236,8 @@ class KLAdaptiveLRController:
         self.lr_max          = lr_max
         self.decrease_factor = decrease_factor
         self.increase_factor = increase_factor
+        self.kl_floor                   = kl_floor
+        self.max_consecutive_increases  = max_consecutive_increases
         self.verbose         = verbose
 
         # Diagnostics
@@ -198,6 +245,22 @@ class KLAdaptiveLRController:
         self.n_increased: int   = 0
         self.n_decreased: int   = 0
         self.n_unchanged: int   = 0
+        self.n_degenerate: int  = 0   # batches where KL was ≤ 0, NaN, or below kl_floor
+
+        # Consecutive-increase tracking (safety cap)
+        self.consecutive_increases: int = 0
+
+    # ------------------------------------------------------------------
+    @property
+    def is_lr_pinned(self) -> bool:
+        """True if any controlled LR is currently at lr_max."""
+        for opt, group_indices in self.optimizers:
+            indices = group_indices if group_indices is not None \
+                      else list(range(len(opt.param_groups)))
+            for gi in indices:
+                if opt.param_groups[gi]["lr"] >= self.lr_max:
+                    return True
+        return False
 
     # ------------------------------------------------------------------
     def step(self, kl: float, agent_id: str = "") -> str:
@@ -218,16 +281,68 @@ class KLAdaptiveLRController:
         self.last_kl = kl
         action = "unchanged"
 
+        # ── Safeguard 1: degenerate KL (NaN, negative) ────────────────
+        # A KL reading of exactly 0.0, negative, or NaN means the policy
+        # logits have saturated or a numerical issue occurred.  Never
+        # treat this as "too low."
+        if kl <= 0.0 or math.isnan(kl):
+            self.n_degenerate += 1
+            if self.verbose:
+                label = f"[{agent_id}] " if agent_id else ""
+                print(
+                    f"  [KL-LR] {label}DEGENERATE kl={kl} -- "
+                    f"skipping LR adjust (n_degenerate={self.n_degenerate})",
+                    flush=True,
+                )
+            return "unchanged"
+
+        # ── Safeguard 2: deadband floor ───────────────────────────────
+        # Below kl_floor the estimator has no meaningful resolution to
+        # distinguish genuine convergence from floating-point noise.
+        # Treat as "unchanged" so we don't trigger LR increases on
+        # degenerate-magnitude signals.
+        if kl < self.kl_floor:
+            self.n_degenerate += 1
+            self.consecutive_increases = 0   # reset cap on any non-increase
+            if self.verbose:
+                label = f"[{agent_id}] " if agent_id else ""
+                print(
+                    f"  [KL-LR] {label}BELOW_FLOOR kl={kl:.2e} "
+                    f"< floor={self.kl_floor:.2e} -- "
+                    f"treating as unchanged (n_degenerate={self.n_degenerate})",
+                    flush=True,
+                )
+            return "unchanged"
+
+        # ── Normal KL band logic ──────────────────────────────────────
         if kl > KL_HIGH_THRESHOLD * self.kl_target:
             factor = self.decrease_factor
             action = "decreased"
             self.n_decreased += 1
+            self.consecutive_increases = 0   # reset cap on decrease
         elif kl < KL_LOW_THRESHOLD * self.kl_target:
+            # ── Safeguard 3: consecutive-increase cap ─────────────────
+            if self.consecutive_increases >= self.max_consecutive_increases:
+                # Cap reached — refuse further increases until a
+                # "decreased" or "unchanged" resets the counter.
+                self.n_unchanged += 1
+                if self.verbose:
+                    label = f"[{agent_id}] " if agent_id else ""
+                    print(
+                        f"  [KL-LR] {label}CONSEC_CAP kl={kl:.5f} "
+                        f"consecutive_increases={self.consecutive_increases} "
+                        f">= cap={self.max_consecutive_increases} -- "
+                        f"refusing further LR increase",
+                        flush=True,
+                    )
+                return "unchanged"
             factor = self.increase_factor
             action = "increased"
             self.n_increased += 1
+            self.consecutive_increases += 1
         else:
             self.n_unchanged += 1
+            self.consecutive_increases = 0   # reset cap in the normal band
             return action
 
         # Apply the factor to every targeted param group
@@ -247,6 +362,7 @@ class KLAdaptiveLRController:
                         f"  [KL-LR] {label}group={gi}  "
                         f"kl={kl:.5f}  kl_target={self.kl_target:.4f}  "
                         f"action={action}  "
+                        f"consec_inc={self.consecutive_increases}  "
                         f"lr: {old_lr:.2e} → {new_lr:.2e}",
                         flush=True,
                     )
@@ -254,36 +370,48 @@ class KLAdaptiveLRController:
 
     # ------------------------------------------------------------------
     def get_lrs(self) -> dict:
-        """Return a snapshot of current LRs for logging / TensorBoard."""
+        """Return a snapshot of current LRs and controller diagnostics."""
         snapshot = {}
         for opt_idx, (opt, group_indices) in enumerate(self.optimizers):
             indices = group_indices if group_indices is not None \
                       else list(range(len(opt.param_groups)))
             for gi in indices:
                 snapshot[f"opt{opt_idx}_group{gi}"] = opt.param_groups[gi]["lr"]
+        snapshot["consecutive_increases"] = self.consecutive_increases
+        snapshot["is_lr_pinned"] = self.is_lr_pinned
         return snapshot
 
     # ------------------------------------------------------------------
     def state_dict(self) -> dict:
         """Serialisable state for checkpointing."""
         return {
-            "last_kl":     self.last_kl,
-            "n_increased": self.n_increased,
-            "n_decreased": self.n_decreased,
-            "n_unchanged": self.n_unchanged,
-            "kl_target":   self.kl_target,
-            "lr_min":      self.lr_min,
-            "lr_max":      self.lr_max,
+            "last_kl":                  self.last_kl,
+            "n_increased":              self.n_increased,
+            "n_decreased":              self.n_decreased,
+            "n_unchanged":              self.n_unchanged,
+            "n_degenerate":             self.n_degenerate,
+            "consecutive_increases":    self.consecutive_increases,
+            "kl_target":                self.kl_target,
+            "kl_floor":                 self.kl_floor,
+            "lr_min":                   self.lr_min,
+            "lr_max":                   self.lr_max,
+            "max_consecutive_increases": self.max_consecutive_increases,
             # LR snapshot at save time
             "lrs": self.get_lrs(),
         }
 
     def load_state_dict(self, sd: dict) -> None:
         """Restore counters (does NOT restore optimizer LRs — load those separately)."""
-        self.last_kl     = sd.get("last_kl",     0.0)
-        self.n_increased = sd.get("n_increased",  0)
-        self.n_decreased = sd.get("n_decreased",  0)
-        self.n_unchanged = sd.get("n_unchanged",  0)
+        self.last_kl                   = sd.get("last_kl",                   0.0)
+        self.n_increased               = sd.get("n_increased",               0)
+        self.n_decreased               = sd.get("n_decreased",               0)
+        self.n_unchanged               = sd.get("n_unchanged",               0)
+        self.n_degenerate              = sd.get("n_degenerate",              0)
+        self.consecutive_increases     = sd.get("consecutive_increases",     0)
+        # Allow checkpoint overrides for tunable thresholds
+        self.kl_floor                  = sd.get("kl_floor", self.kl_floor)
+        self.max_consecutive_increases = sd.get(
+            "max_consecutive_increases", self.max_consecutive_increases)
 
 
 # ---------------------------------------------------------------------------
@@ -351,3 +479,139 @@ def build_kl_adaptive_optimizer(
     )
 
     return actor_opt, critic_opt, gat_opt, kl_ctrl
+
+
+# ---------------------------------------------------------------------------
+# KL-Adaptive Clip-Ratio Controller
+# ---------------------------------------------------------------------------
+
+class KLAdaptiveClipController:
+    """Adjusts clip ratio based on observed KL divergence.
+
+    Same adjustment rule as KLAdaptiveLRController but modifies clip_ratio
+    instead of learning rates.  The clip_ratio is stored in a mutable
+    *container* (a list with one element) so the controller can update it
+    in-place and parent code reads it transparently.
+
+    KL > kl_target * high_mult  →  clip *= clip_down   (tighten clipping)
+    KL < kl_target * low_mult   →  clip *= clip_up     (loosen clipping)
+    otherwise                    →  clip unchanged
+
+    Parameters
+    ----------
+    clip_holder : list[float]
+        A single-element list holding the current clip ratio.
+        The controller writes to ``clip_holder[0]``.
+    kl_target : float
+        Desired KL per update step.
+    clip_min, clip_max : float
+        Absolute bounds on the clip ratio.
+    high_mult : float
+        KL > kl_target * high_mult triggers a decrease.
+    low_mult : float
+        KL < kl_target * low_mult triggers an increase.
+    clip_down : float
+        Multiplier when KL is too high (< 1.0).
+    clip_up : float
+        Multiplier when KL is too low (> 1.0).
+    verbose : bool
+        Print a message whenever the clip ratio is adjusted.
+    """
+
+    def __init__(
+        self,
+        clip_holder: list,
+        kl_target:  float = KL_TARGET_DEFAULT,
+        clip_min:   float = 0.05,
+        clip_max:   float = 0.40,
+        high_mult:  float = KL_HIGH_THRESHOLD,
+        low_mult:   float = KL_LOW_THRESHOLD,
+        clip_down:  float = 0.80,
+        clip_up:    float = 1.20,
+        verbose:    bool  = False,
+    ):
+        self.clip_holder = clip_holder
+        self.kl_target   = kl_target
+        self.clip_min    = clip_min
+        self.clip_max    = clip_max
+        self.high_mult   = high_mult
+        self.low_mult    = low_mult
+        self.clip_down   = clip_down
+        self.clip_up     = clip_up
+        self.verbose     = verbose
+
+        # Diagnostics
+        self.last_kl:     float = 0.0
+        self.n_increased: int   = 0
+        self.n_decreased: int   = 0
+        self.n_unchanged: int   = 0
+
+    # ------------------------------------------------------------------
+    def step(self, kl: float, agent_id: str = "") -> str:
+        """Check KL and adjust clip ratio if necessary.
+
+        Parameters
+        ----------
+        kl : float
+            KL divergence computed after the latest PPO update.
+        agent_id : str, optional
+            Label for verbose log messages (e.g. tls_id).
+
+        Returns
+        -------
+        str
+            One of ``"decreased"``, ``"increased"``, ``"unchanged"``.
+        """
+        self.last_kl = kl
+        action = "unchanged"
+
+        if kl > self.high_mult * self.kl_target:
+            factor = self.clip_down
+            action = "decreased"
+            self.n_decreased += 1
+        elif kl < self.low_mult * self.kl_target:
+            factor = self.clip_up
+            action = "increased"
+            self.n_increased += 1
+        else:
+            self.n_unchanged += 1
+            return action
+
+        old_clip = self.clip_holder[0]
+        new_clip = max(self.clip_min, min(self.clip_max, old_clip * factor))
+        self.clip_holder[0] = new_clip
+
+        if self.verbose and new_clip != old_clip:
+            label = f"[{agent_id}] " if agent_id else ""
+            print(
+                f"  [KL-CLIP] {label}"
+                f"kl={kl:.5f}  kl_target={self.kl_target:.4f}  "
+                f"clip: {old_clip:.4f} -> {new_clip:.4f}  "
+                f"action={action}",
+                flush=True,
+            )
+        return action
+
+    # ------------------------------------------------------------------
+    def get_clip(self) -> float:
+        """Return the current clip ratio from the mutable holder."""
+        return self.clip_holder[0]
+
+    # ------------------------------------------------------------------
+    def state_dict(self) -> dict:
+        """Serialisable state for checkpointing."""
+        return {
+            "last_kl":     self.last_kl,
+            "n_increased": self.n_increased,
+            "n_decreased": self.n_decreased,
+            "n_unchanged": self.n_unchanged,
+            "clip":        self.clip_holder[0],
+        }
+
+    def load_state_dict(self, sd: dict) -> None:
+        """Restore counters and clip ratio."""
+        self.last_kl     = sd.get("last_kl",     0.0)
+        self.n_increased = sd.get("n_increased",  0)
+        self.n_decreased = sd.get("n_decreased",  0)
+        self.n_unchanged = sd.get("n_unchanged",  0)
+        self.clip_holder[0] = sd.get("clip", self.clip_holder[0])

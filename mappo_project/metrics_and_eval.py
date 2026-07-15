@@ -344,8 +344,9 @@ def load_checkpoint(agents: dict, save_dir: str, episode: str = "emergency") -> 
 
         # -- Agent state ----------------------------------------------------
         if hasattr(agent, "current_intent"):
+            _idim = getattr(agent, "intent_dim", 1)
             agent.current_intent = np.array(
-                data.get("current_intent", np.zeros(agent.intent_dim, dtype=np.float32)),
+                data.get("current_intent", np.zeros(_idim, dtype=np.float32)),
                 dtype=np.float32,
             ).copy()
         if hasattr(agent, "neighbor_intents"):

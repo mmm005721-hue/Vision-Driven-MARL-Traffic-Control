@@ -96,15 +96,67 @@ from .intent_aggregators import BaseIntentAggregator, GATIntentAggregator as _GA
 from .ev_priority import BaseEVPriorityModule, DefaultEVPriority
 from .kl_adaptive_lr import (
     KLAdaptiveLRController,
+    KLAdaptiveClipController,
     build_kl_adaptive_optimizer,
     compute_kl_divergence,
+    compute_kl_from_logits,
     KL_TARGET_DEFAULT,
     LR_MIN, LR_MAX,
     LR_DECREASE_FACTOR, LR_INCREASE_FACTOR,
 )
 
 __all__ = ['RolloutBuffer', 'MAPPOAgent', '_broadcast_intents', '_build_global_intent_vec',
-           'KLAdaptiveLRController', 'compute_kl_divergence', 'build_kl_adaptive_optimizer']
+           'KLAdaptiveLRController', 'KLAdaptiveClipController', 'compute_kl_divergence',
+           'compute_kl_from_logits', 'build_kl_adaptive_optimizer']
+
+# Module-level flag: once we discover torch.compile/Triton is broken on this
+# machine (e.g. WSL2 GPU-virtualization + Triton autotune failures), we stop
+# retrying compilation for every subsequent agent in this process. Without
+# this, N intersections == N slow failed compile attempts on every run.
+_COMPILE_BROKEN_ON_THIS_MACHINE = False
+
+
+def _try_compile_with_fallback(actor, critic, state_dim, intent_dim, device):
+    """
+    Wrap actor/critic with torch.compile and *actually* verify it works by
+    running one real forward pass through each (compilation + Triton
+    autotuning is lazy and only happens on first call — a bare
+    `torch.compile(model)` never raises, so wrapping it in try/except like
+    the old code did was not a real safety net).
+
+    If the warm-up forward pass throws (e.g. `cudaErrorUnknown` from Triton
+    autotuning on WSL2), we discard the compiled wrapper and fall back to
+    plain eager-mode modules so training can proceed at full n_workers
+    throughput instead of crashing mid-run.
+    """
+    global _COMPILE_BROKEN_ON_THIS_MACHINE
+    if _COMPILE_BROKEN_ON_THIS_MACHINE:
+        return actor, critic
+
+    n_agents = len(INTERSECTIONS)
+    compiled_actor  = torch.compile(actor,  mode="default")
+    compiled_critic = torch.compile(critic, mode="default")
+
+    try:
+        with torch.no_grad():
+            dummy_state  = torch.zeros(2, state_dim, device=device)
+            dummy_intent = torch.zeros(2, intent_dim, device=device)
+            dummy_global = torch.zeros(2, intent_dim * n_agents, device=device)
+            compiled_actor(dummy_state, dummy_intent)
+            compiled_critic(dummy_state, dummy_global)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+        return compiled_actor, compiled_critic
+    except Exception as exc:
+        _COMPILE_BROKEN_ON_THIS_MACHINE = True
+        print(f"[torch.compile] Warm-up failed ({exc.__class__.__name__}: {exc}). "
+              f"Falling back to eager mode for this and all subsequent agents.",
+              flush=True)
+        try:
+            torch._dynamo.reset()
+        except Exception:
+            pass
+        return actor, critic
 
 
 class RolloutBuffer:
@@ -156,6 +208,14 @@ class RolloutBuffer:
                 gae = delta + gamma * lam * gae
             advantages[t] = gae
         returns = advantages + self.values[:self.size]
+        # FIX-B (audit): Advantage normalisation is strictly PER-AGENT.
+        # Each MAPPOAgent owns its own RolloutBuffer, which is populated
+        # exclusively with that agent's transitions.  No pooling or sharing
+        # of advantages across agents occurs — mean/std are computed over
+        # this single agent's rollout only.  This is the correct MAPPO
+        # design: each agent normalises its own advantage signal so that
+        # gradient magnitudes are comparable across agents with different
+        # reward scales (important after FIX-A switched to per-TLS capacity).
         std = advantages.std()
         if std > 1e-8:
             advantages = (advantages - advantages.mean()) / (std + 1e-8)
@@ -181,6 +241,10 @@ class RolloutBuffer:
 class MAPPOAgent:
     _lane_length_cache: dict[str, float] = {}
 
+    @property
+    def clip_ratio(self) -> float:
+        return self._clip_holder[0]
+
     def __init__(
         self,
         tls_id: str,
@@ -189,6 +253,7 @@ class MAPPOAgent:
         intent_aggregator: "BaseIntentAggregator | None" = None,
         ev_module: "BaseEVPriorityModule | None" = None,
         use_adaptive_lr: bool = True,
+        use_adaptive_clip: bool = True,
     ):
         self.tls_id    = tls_id
         self.device    = device
@@ -197,7 +262,7 @@ class MAPPOAgent:
         self.learning_rate   = LEARNING_RATE
         self.gamma           = GAMMA
         self.gae_lambda      = GAE_LAMBDA
-        self.clip_ratio      = CLIP_RATIO
+        self._clip_holder    = [CLIP_RATIO]  # mutable container for adaptive clip control
         self.entropy_coeff   = ENTROPY_COEFF
         self.value_loss_coeff = VALUE_LOSS_COEFF
         self.n_epochs        = N_EPOCHS
@@ -240,7 +305,8 @@ class MAPPOAgent:
         # Defaults preserve identical behaviour to the original hardcoded code.
         self.reward_func:       BaseRewardFunction    = reward_func       or BackPressureReward()
         self.ev_module:         BaseEVPriorityModule  = ev_module         or DefaultEVPriority()
-        self._use_adaptive_lr:  bool                  = use_adaptive_lr
+        self._use_adaptive_lr:   bool = use_adaptive_lr
+        self._use_adaptive_clip: bool = use_adaptive_clip
         # intent_aggregator is stored after the GAT optimiser is set up below.
 
         self.actor  = ActorNetwork(self.state_dim, self.action_dim, self.intent_dim).to(device)
@@ -251,11 +317,8 @@ class MAPPOAgent:
         # Only attempt compilation on non-Windows platforms.
         import platform as _plat_agent
         if self._use_cuda and _plat_agent.system() != "Windows":
-            try:
-                self.actor  = torch.compile(self.actor,  mode="default")
-                self.critic = torch.compile(self.critic, mode="default")
-            except Exception:
-                pass
+            self.actor, self.critic = _try_compile_with_fallback(
+                self.actor, self.critic, self.state_dim, self.intent_dim, device)
         if self._use_cuda:
             self._scaler = torch.amp.GradScaler(device="cuda")
         else:
@@ -264,6 +327,18 @@ class MAPPOAgent:
         # -- ONNX inference session (populated lazily after first export) ---
         self._onnx_actor_session  = None
         self._onnx_export_done    = False
+        # BUGFIX (policy-collapse @ export cadence): export_onnx() snapshots
+        # the actor and, once done, choose_action() would silently switch to
+        # that frozen snapshot for every future action -- even though
+        # self.actor keeps training live in the background. Every re-export
+        # (every `onnx_export_interval` episodes) then dumped N episodes of
+        # accumulated gradient drift into behaviour in one discontinuous
+        # jump, which looked like periodic policy collapse.
+        # `use_onnx_for_training` gates that swap: it must stay False for
+        # the whole training run so choose_action() always uses the live
+        # PyTorch actor. Only a genuine post-training inference/deployment
+        # path should ever set this True.
+        self.use_onnx_for_training = False
 
         # -- KL-Adaptive per-group optimizers --------------------------------
         # Three distinct learning rates:
@@ -285,9 +360,20 @@ class MAPPOAgent:
         # once gat_optimizer exists.  The None guard in train_epoch / update_gat
         # prevents any adjustment before the controller is ready.
         self._kl_controller: "KLAdaptiveLRController | None" = None
+        # -- KL-Adaptive Clip controller (wired alongside LR controller) --
+        self._clip_controller: "KLAdaptiveClipController | None" = None
         # Running EMA of per-batch KL for diagnostics / TensorBoard logging
         self._kl_ema: float = 0.0
         self._kl_ema_alpha: float = 0.1   # smoothing factor
+        # Per-episode mean_kl / KL-controller action counts, set by train_step()
+        # after each train_epoch() call. Defaults let readers (e.g. a CSV
+        # logger in training_loop.py) safely check them before the first
+        # training step has happened (buffer not full yet, etc.).
+        self.last_mean_kl: float = 0.0
+        self.last_kl_action_counts: "dict | None" = None
+        # Diagnostic-only distributional KL (see compute_kl_from_logits usage
+        # in train_epoch). Never read by any controller / optimizer logic.
+        self.last_true_kl: float = 0.0
 
         self._entropy_history: list[float] = []
         self._entropy_boost_remaining: int  = 0      # episodes left in boost window
@@ -316,8 +402,9 @@ class MAPPOAgent:
             lr=KL_GAT_LR,
         )
 
-        # -- Finalise KL-Adaptive controller now that all three optimizers exist --
+        # -- Finalise KL-Adaptive controllers now that all three optimizers exist --
         self._setup_kl_controller()
+        self._setup_kl_clip_controller()
 
         self.rollout_buffer = RolloutBuffer(MEMORY_CAPACITY, self.state_dim, self.intent_dim)
 
@@ -507,6 +594,28 @@ class MAPPOAgent:
             verbose         = False,
         )
 
+    def _setup_kl_clip_controller(self) -> None:
+        """Wire the KLAdaptiveClipController to adjust clip_ratio based on KL.
+
+        Called once from __init__ after ``_setup_kl_controller()``.
+        When ``use_adaptive_clip=False`` the controller is left as ``None``
+        and the clip ratio stays fixed at its initial value for the whole run.
+        """
+        if not self._use_adaptive_clip:
+            self._clip_controller = None
+            return
+        self._clip_controller = KLAdaptiveClipController(
+            clip_holder = self._clip_holder,
+            kl_target   = KL_TARGET,
+            clip_min    = CLIP_MIN,
+            clip_max    = CLIP_MAX,
+            high_mult   = KL_HIGH_MULT,
+            low_mult    = KL_LOW_MULT,
+            clip_down   = CLIP_DOWN,
+            clip_up     = CLIP_UP,
+            verbose     = False,
+        )
+
     def export_onnx(self, save_dir: str) -> str:
         """
         Export the actor to ONNX and load an OrtSession for fast CPU/CUDA inference.
@@ -582,6 +691,11 @@ class MAPPOAgent:
             self._onnx_actor_session = ort.InferenceSession(
                 path, sess_options=sess_opts, providers=providers)
             self._onnx_export_done = True
+            if not self.use_onnx_for_training:
+                print(f"  [ONNX] {self.tls_id}: snapshot exported to {path} "
+                      f"(artifact only -- choose_action still uses the live "
+                      f"PyTorch actor since use_onnx_for_training=False)",
+                      flush=True)
         except Exception as e:
             print(f"[ONNX] Session creation failed for {self.tls_id}: {e}", flush=True)
             self._onnx_actor_session = None
@@ -608,8 +722,12 @@ class MAPPOAgent:
         """Choose action given a pre-computed combined intent (avoids recomputing GAT).
 
         """
-        # ONNX fast path -- only used for stochastic (training) inference
-        if self._onnx_export_done and self._onnx_actor_session is not None \
+        # ONNX fast path -- ONLY for genuine post-training inference. Gated
+        # behind use_onnx_for_training (default False) so a mid-training
+        # export never silently swaps the acting policy away from the live,
+        # currently-training PyTorch actor (see BUGFIX note in __init__).
+        if self.use_onnx_for_training and self._onnx_export_done \
+                and self._onnx_actor_session is not None \
                 and not deterministic:
             action, new_intent = self._choose_action_onnx(combined_intent)
             self.current_intent = new_intent.astype(np.float32)
@@ -633,8 +751,9 @@ class MAPPOAgent:
         agg_intent = self.aggregate_neighbor_intents()
         combined_intent = (self.current_intent + agg_intent) / 2.0
 
-        # -- ONNX fast path (inference only, no grad needed) ---------------
-        if self._onnx_export_done and self._onnx_actor_session is not None \
+        # -- ONNX fast path: post-training inference only, see above -------
+        if self.use_onnx_for_training and self._onnx_export_done \
+                and self._onnx_actor_session is not None \
                 and not deterministic:
             action, new_intent = self._choose_action_onnx(combined_intent)
             self.current_intent = new_intent.astype(np.float32)
@@ -693,29 +812,15 @@ class MAPPOAgent:
 
         Formula (default: BackPressureReward)
         -------
-        r_i = -mean_{phi} [ (q_in_phi - q_out_phi) / UNIFIED_BP_CAPACITY ]
+        r_i = -mean_{phi} [ (q_in_phi - q_out_phi) / capacity(tls_id) ]
 
-        Why unified capacity?
-        ----------------------
-        Previously each agent divided by its own ``_QUEUE_CAPACITY_PER_TLS``
-        (TL1->90, TL2->70, TL3/TL4->20).  A fixed queue of, say, 10 vehicles
-        produced a normalised pressure of 10/20 = 0.50 at TL3 but only
-        10/90 ≈ 0.11 at TL1 -- a 4.5× signal difference for the same physical
-        congestion.  This biases the shared critic and the GAT intent vectors
-        toward the small intersections and causes the PPO update to over-weight
-        TL3/TL4 gradients.
-
-        Using the same constant for every agent (``UNIFIED_BP_CAPACITY``,
-        matching the network-wide ``QUEUE_CAPACITY`` default) puts all four
-        agents on a common scale.  The FixedTimeController.get_reward() uses
-        the same constant so that BP-Score comparisons in the UI and Excel
-        export remain apples-to-apples.
-
-        Note: ``qcap`` cancels algebraically when both q_in and q_out are
-        normalised by the same value, but the *absolute magnitude* of the
-        resulting pressure feeds the shared critic's value targets, the intent
-        vectors, and the logged reward -- so the scale still matters for
-        multi-agent coordination.
+        Per-TLS capacity
+        ----------------
+        Each agent now divides by its own ``_QUEUE_CAPACITY_PER_TLS`` value
+        (TL1->90, TL2->70, TL3/TL4->20) which reflects the actual lane count
+        and saturation flow.  This prevents TL1 (16 lanes) from producing
+        reward magnitudes ~4.5x larger than TL3/TL4 (8-10 lanes), which was
+        the primary cause of TL1 reward instability and gradient dominance.
         """
         # -- EV potential-based reward shaping (Ng et al. 1999) ------------------
         # r'(s,a,s') = r_BP(s,a) + α·(γ·Φ(s') − Φ(s))
@@ -776,10 +881,11 @@ class MAPPOAgent:
                 lp        = log_probs.gather(1, acts_t.unsqueeze(1)).squeeze(1)
         return lp.float().cpu().numpy()
 
-    def train_epoch(self, advantages: np.ndarray, returns: np.ndarray) -> tuple[float, float]:
+    def train_epoch(self, advantages: np.ndarray, returns: np.ndarray) -> tuple[float, float, float]:
         total_loss    = 0.0
         total_entropy = 0.0
-        total_kl      = 0.0   # KL-ADAPTIVE: accumulate KL for diagnostics
+        total_kl      = 0.0   # approx_kl (sample-based) accumulator — diagnostic only
+        total_true_kl = 0.0   # distributional KL accumulator — diagnostic only
         n_batches     = 0
         use_amp       = self._use_cuda and self._scaler is not None
 
@@ -813,7 +919,7 @@ class MAPPOAgent:
 
                 with torch.amp.autocast(device_type="cuda") if use_amp else _null_ctx():
                     # -- Actor loss (PPO-clip) ----------------------------------
-                    logits, _ = self.actor(states_t, intents_t)
+                    logits, new_intent = self.actor(states_t, intents_t)
                     log_probs = torch.log_softmax(logits, dim=-1)
                     log_probs = log_probs.gather(1, actions_t).squeeze(1)
 
@@ -837,7 +943,43 @@ class MAPPOAgent:
                         nn.functional.mse_loss(values,    returns_t),
                         nn.functional.mse_loss(v_clipped, returns_t),
                     )
-                    loss = actor_loss + self.value_loss_coeff * critic_loss
+
+                    # -- INTENT-CONSISTENCY (auxiliary) --------------------------
+                    # Direct learning signal for the actor's intent_head: does
+                    # THIS agent's freshly-produced intent (new_intent, still
+                    # attached to the actor graph) help the *centralized*
+                    # critic explain the joint return better?
+                    #
+                    # We splice new_intent into this agent's slot of the global
+                    # intent vector and re-query the critic with FROZEN critic
+                    # weights (via torch.func.functional_call), so gradient
+                    # flows only into new_intent -> intent_head -> actor, never
+                    # into the critic itself (that stays critic_loss's job,
+                    # using the untouched global_intents_t from the buffer).
+                    my_idx = _TLS_INDEX[self.tls_id]
+                    global_intents_spliced = global_intents_t.clone()
+                    start = my_idx * self.intent_dim
+                    end   = start + self.intent_dim
+                    global_intents_spliced[:, start:end] = new_intent
+
+                    frozen_params = {
+                        k: v.detach() for k, v in self.critic.named_parameters()
+                    }
+                    frozen_buffers = {
+                        k: v.detach() for k, v in self.critic.named_buffers()
+                    }
+                    values_from_new_intent = torch.func.functional_call(
+                        self.critic,
+                        (frozen_params, frozen_buffers),
+                        (states_t, global_intents_spliced),
+                    ).squeeze(1)
+
+                    intent_consistency_loss = nn.functional.mse_loss(
+                        values_from_new_intent, returns_t.detach())
+
+                    loss = (actor_loss
+                            + self.value_loss_coeff * critic_loss
+                            + INTENT_CONSISTENCY_COEFF * intent_consistency_loss)
 
                 if use_amp:
                     self._scaler.scale(loss).backward()
@@ -873,26 +1015,92 @@ class MAPPOAgent:
                         post_log_probs = torch.log_softmax(
                             post_logits.float(), dim=-1
                         ).gather(1, actions_t).squeeze(1)
-                        # KL ≈ E[log π_old - log π_new]  (non-negative in expectation)
+                        # approx_kl: the sample-based PPO estimator (same one
+                        # OpenAI's PPO implementations use for early-stopping /
+                        # LR control). It is computed only on the SELECTED
+                        # actions' log-probs, not the full distribution, so it
+                        # has no non-negativity guarantee and can go negative
+                        # (e.g. when the update happens to raise the
+                        # probability of the sampled actions on average).
+                        # DIAGNOSTIC ONLY — the controller, clip adapter,
+                        # early stopping, and all optimizer logic are driven
+                        # by batch_true_kl (see below).
                         batch_kl = compute_kl_divergence(
                             old_lp_t.float(), post_log_probs)
 
-                    # Step 2: Adjust LRs based on observed KL
-                    self._kl_controller.step(batch_kl, agent_id=self.tls_id)
+                        # true_kl: full distributional KL(old || new) computed
+                        # from the complete logit vectors (`logits` = pre-step,
+                        # `post_logits` = post-step -- both already available,
+                        # so this adds no extra forward pass). Mathematically
+                        # guaranteed >= 0 (up to floating-point precision) by
+                        # Gibbs' inequality.  This IS the signal fed into
+                        # _kl_controller and _clip_controller (FIX-2).
+                        batch_true_kl = compute_kl_from_logits(
+                            logits.float(), post_logits.float())
 
-                    # Update EMA for diagnostics
+                    # Step 2: Adjust LRs based on observed KL
+                    # FIX-2 (KL signal): Previously used batch_kl (approx_kl),
+                    # a high-variance sample-based estimator computed on selected
+                    # actions only, re-evaluated on the same mini-batch right
+                    # after its own gradient step.  This gives a noisy, possibly
+                    # negative signal that does not reflect true distributional
+                    # drift.  Switch to batch_true_kl — the full distributional
+                    # KL(old||new) computed from complete logit vectors, which is
+                    # mathematically >= 0 (Gibbs' inequality) and far more stable.
+                    self._kl_controller.step(batch_true_kl, agent_id=self.tls_id)
+
+                    # Step 3: Adjust clip ratio based on same KL
+                    if self._clip_controller is not None:
+                        self._clip_controller.step(batch_true_kl, agent_id=self.tls_id)
+
+                    # Diagnostic: print old vs new KL so we can monitor the
+                    # difference between the noisy approx_kl and the stable
+                    # true_kl that now drives the controller.
+                    if n_batches <= 2:
+                        print(
+                            f"  [KL-COMPARE] {self.tls_id}: "
+                            f"approx_kl={batch_kl:.6f}  "
+                            f"true_kl={batch_true_kl:.6f}",
+                            flush=True,
+                        )
+
+                    # Update EMA for diagnostics (now tracks true_kl)
                     self._kl_ema = (
-                        self._kl_ema_alpha * batch_kl
+                        self._kl_ema_alpha * batch_true_kl
                         + (1.0 - self._kl_ema_alpha) * self._kl_ema
                     )
-                    total_kl += batch_kl
+                    total_kl      += batch_kl        # approx_kl (sample-based) for diagnostics
+                    total_true_kl += batch_true_kl    # distributional KL for diagnostics
                 # ── END KL-ADAPTIVE LR ──────────────────────────────────────
 
                 n_batches  += 1
 
         mean_loss    = total_loss    / max(n_batches, 1)
         mean_entropy = total_entropy / max(n_batches, 1)
-        return mean_loss, mean_entropy
+        mean_kl      = total_kl      / max(n_batches, 1)
+        mean_true_kl = total_true_kl / max(n_batches, 1)
+        # Diagnostics were already tracked inside KLAdaptiveLRController
+        # (n_increased / n_decreased / n_unchanged) but never surfaced --
+        # expose them here as instance attributes so training_loop.py can
+        # log per-episode without changing the controller's own logic.
+        if self._kl_controller is not None:
+            self.last_kl_action_counts = {
+                "increased":            self._kl_controller.n_increased,
+                "decreased":            self._kl_controller.n_decreased,
+                "unchanged":            self._kl_controller.n_unchanged,
+                "degenerate":           self._kl_controller.n_degenerate,
+                "consecutive_increases": self._kl_controller.consecutive_increases,
+                "is_lr_pinned":         self._kl_controller.is_lr_pinned,
+            }
+        else:
+            self.last_kl_action_counts = None
+        # last_true_kl: epoch-mean of the distributional KL that drives the
+        # controller, surfaced as an instance attribute so training_loop.py
+        # can log it to CSV without changing train_epoch()'s return signature.
+        # The *instance attribute* is diagnostic-only (controllers read
+        # batch_true_kl during the training loop, not this attribute).
+        self.last_true_kl = mean_true_kl
+        return mean_loss, mean_entropy, mean_kl
 
 
 
@@ -935,16 +1143,21 @@ class MAPPOAgent:
                   flush=True)
             return 0.0
         advantages, returns = self.rollout_buffer.compute_gae()
-        loss, mean_entropy = self.train_epoch(advantages, returns)
+        loss, mean_entropy, _mean_kl = self.train_epoch(advantages, returns)
+        # KL diagnostic: expose the per-episode mean_kl (previously discarded
+        # here) as an instance attribute so training_loop.py can log it to a
+        # CSV without changing this method's return signature or behavior.
+        self.last_mean_kl = _mean_kl
         self.rollout_buffer.clear()
         if agents is not None:
             self._update_gat_from_peers(agents)
         self.step_losses.append(loss)
 
-        if self._actor_scheduler is not None:
-            self._actor_scheduler.step()
-        if self._critic_scheduler is not None:
-            self._critic_scheduler.step()
+        # NOTE: CosineAnnealingLR .step() calls intentionally removed.
+        # The KL-adaptive controller (_kl_controller) is the sole authority
+        # on actor/critic LRs -- it adjusts param_groups['lr'] in-place
+        # during train_epoch().  Stepping the cosine schedulers here would
+        # overwrite those KL-driven values every episode.
 
         self._check_entropy_collapse(mean_entropy)
         return loss
@@ -972,7 +1185,7 @@ class MAPPOAgent:
         # Reward-weighted target: softmax over neighbor rewards (temperature=50)
         # amplifies small reward differences so attention is meaningful even when
         # all rewards cluster near -0.05.  Fallback to self-intent when isolated.
-        _TEMP = 50.0
+        _TEMP = 5
         target = torch.zeros_like(mat)
         for tls_id in INTERSECTIONS:
             i         = _TLS_INDEX[tls_id]

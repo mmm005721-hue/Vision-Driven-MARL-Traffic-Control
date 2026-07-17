@@ -1,208 +1,143 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/status-active--development-2ea043?style=flat-square">
-  <img alt="Status" src="https://img.shields.io/badge/status-active--development-1f883d?style=flat-square">
-</picture>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square">
-  <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square">
-</picture>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/license-MIT-green?style=flat-square">
-  <img alt="License" src="https://img.shields.io/badge/license-MIT-green?style=flat-square">
-</picture>
+# Vision-Driven MARL Traffic Control
 
-# SmartTraffic-OM
-
-Multi-agent reinforcement learning system for adaptive traffic signal control,
-developed as a graduation project at the **Faculty of Computers and Artificial
-Intelligence, Sphinx University** (Assiut, Egypt).
-
----
+Multi-agent reinforcement learning system for adaptive traffic signal control, using MAPPO with hierarchical GAT intent sharing.
 
 ## Overview
 
-The system combines MAPPO with a **hierarchical graph-attention (GAT)**
-intent-sharing mechanism: each traffic signal learns a local policy while
-exchanging compressed "intent" messages with neighbours through local clusters
-and an inter-cluster gateway. This lets signals coordinate across the network
-without a fully centralised controller.
+This project implements a multi-agent reinforcement learning system that optimizes traffic signal control at urban intersections. It combines MAPPO (Multi-Agent Proximal Policy Optimization) with a hierarchical graph-attention (GAT) intent-sharing mechanism.
 
 **Key features:**
+- **MAPPO + Hierarchical GAT** — Multi-agent PPO with local-cluster + gateway attention
+- **KL-adaptive learning rates** — Automatic scaling based on policy KL divergence
+- **Emergency vehicle priority** — Dedicated reward shaping for emergency vehicles
+- **SUMO simulation** — Evaluated on a real intersection network
 
-- **MAPPO + Hierarchical GAT** — multi-agent PPO with local-cluster + gateway
-  attention for scalable coordination.
-- **KL-adaptive learning rates** — per-group (actor / critic / GAT) LRs that
-  scale automatically based on observed policy KL divergence.
-- **Emergency vehicle priority** — dedicated reward shaping and phase-selection
-  bias for emergency vehicles.
-- **SUMO simulation** — evaluated on a real intersection network modelled from
-  Assiut, Egypt, using the Eclipse SUMO traffic simulator.
-
-**Baselines included:**
-
-| Algorithm | Intent sharing | Description |
-|---|---|---|
-| MAPPO + Hierarchical GAT | Hierarchical GAT | Proposed method |
-| MAPPO + Flat GAT | Flat (full) GAT | No local clustering |
-| MAPPO + Mean intent | Mean pooling | Simple neighbour averaging |
-| MAPPO + No sharing | None | Independent learners |
-| IPPO | None | Independent PPO baseline |
-| Fixed-Time | — | Pre-timed signal plans |
-| Webster + Pressure | — | Actuated with Webster splits |
-
----
-
-## Repository structure
+## Repository Structure
 
 ```
-SmartTraffic-OM/
-├── main.py                  # Entry point
-├── sumo/                    # SUMO simulation files
-│   ├── OM.sumocfg           # SUMO simulation config
-│   ├── OM.net.xml           # Road network
-│   ├── OM.rou.xml           # Vehicle routes
-│   ├── OM.add.xml           # Detectors and additional logic
-│   ├── OM.png               # Network topology image
-│   └── e2_*.xml             # Lane-area detectors
-├── mappo_project/            # Python package
-│   ├── agent.py             # MAPPOAgent, RolloutBuffer
-│   ├── config.py            # Hyperparameters, network maps
-│   ├── training_loop.py     # Main training loop (MAPPO+GAT)
-│   ├── training_loop_ippo.py
-│   ├── ippo.py
-│   ├── networks.py
-│   ├── intent_aggregators.py
-│   ├── kl_adaptive_lr.py
-│   ├── rewards.py
-│   ├── ev_priority.py
-│   ├── sumo_env.py
-│   ├── metrics_and_eval.py
-│   ├── eval_framework.py
-│   ├── evaluate.py
-│   ├── run_experiments.py
-│   ├── visualization.py
-│   ├── xml_metrics.py
-│   └── verify_xml_metrics.py
-├── pyproject.toml
-├── LICENSE
-├── requirements.txt
-└── .gitignore
+Vision-Driven-MARL-Traffic-Control/
+├── evall.py                      # Evaluation script (Webster-Pressure baseline)
+├── requirements.txt              # Python dependencies
+│
+├── mappo_project/                # Core Python package
+│   ├── agent.py                  # MAPPOAgent, RolloutBuffer
+│   ├── config.py                 # Hyperparameters, network maps
+│   ├── networks.py               # Neural network architectures
+│   ├── intent_aggregators.py     # GAT / flat GAT / mean intent aggregators
+│   ├── training_loop.py          # Main MAPPO+GAT training loop
+│   ├── training_loop_ippo.py     # IPPO training loop
+│   ├── training_loop_vanilla_ppo.py  # Vanilla PPO training loop
+│   ├── ippo.py                   # Independent PPO implementation
+│   ├── vanilla_ppo.py            # Vanilla PPO implementation
+│   ├── rewards.py                # Reward functions
+│   ├── kl_adaptive_lr.py         # KL-adaptive learning rate controller
+│   ├── ev_priority.py            # Emergency vehicle priority logic
+│   ├── sumo_env.py               # SUMO environment wrapper
+│   ├── eval_framework.py         # Evaluation framework
+│   ├── evaluate.py               # Evaluation script
+│   ├── run_experiments.py        # Full ablation experiment runner
+│   ├── metrics_and_eval.py       # Metrics and evaluation utilities
+│   ├── visualization.py          # Plotting / visualization
+│   ├── xml_metrics.py            # XML metrics parser
+│   └── verify_xml_metrics.py     # Cross-check TraCI vs SUMO XML metrics
+│
+├── sumo_train/sumofiles/         # SUMO network files for training
+│   ├── OM.sumocfg                # SUMO simulation config
+│   ├── OM.net.xml                # Road network
+│   ├── OM.rou.xml                # Vehicle routes
+│   ├── OM.add.xml                # Detectors and additional logic
+│   └── e2_*.xml                  # Lane-area detector files
+│
+└── sumo_eval/sumo_eval/          # SUMO network files for evaluation
+    ├── OM.sumocfg                # SUMO simulation config
+    ├── OM.net.xml                # Road network
+    ├── OM.rou.xml                # Vehicle routes
+    └── e2_*.xml                  # Lane-area detector files
 ```
-
----
 
 ## Requirements
 
-- **SUMO** (≥1.18) — [Installation guide](https://sumo.dlr.de/docs/Installing/index.html)
-- Python 3.10+
+- **SUMO** (>= 1.18) — [Installation guide](https://sumo.dlr.de/docs/Installing/index.html)
+- **Python** 3.10+
+- **PyTorch** (with CUDA recommended for GPU training)
+- **PyG** (torch-geometric) for GAT layers
 
 ## Installation
 
 ```bash
-# 1. Install SUMO (see link above)
+# 1. Clone the repository
+git clone https://github.com/mmm005721-hue/Vision-Driven-MARL-Traffic-Control.git
+cd Vision-Driven-MARL-Traffic-Control
 
-# 2. Clone and install the package
-git clone https://github.com/your-org/SmartTraffic-OM.git
-cd SmartTraffic-OM
-pip install -e .
+# 2. Install dependencies
+pip install -r requirements.txt
 
-# 3. (Optional) ONNX support
-pip install -e ".[onnx]"
-
-# 4. (Optional) Development tools
-pip install -e ".[dev]"
+# 3. Ensure SUMO is installed and on your PATH
+sumo --version   # should print SUMO version >= 1.18
 ```
-
----
 
 ## Usage
 
 ### Train MAPPO + Hierarchical GAT (default)
 
 ```bash
-python main.py --sim_file sumo\OM.sumocfg --n_episodes 300
+python mappo_project/training_loop.py --sim_file sumo_train/sumofiles/OM.sumocfg --n_episodes 300
 ```
 
 ### Train baselines
 
 ```bash
-python main.py --sim_file sumo\OM.sumocfg --algorithm flat_gat
-python main.py --sim_file sumo\OM.sumocfg --algorithm ippo --ippo_critic local
+# IPPO
+python mappo_project/training_loop_ippo.py --sim_file sumo_train/sumofiles/OM.sumocfg
+
+# Vanilla PPO
+python mappo_project/training_loop_vanilla_ppo.py --sim_file sumo_train/sumofiles/OM.sumocfg
 ```
 
-### Resume training
+### Evaluate
 
 ```bash
-python main.py --sim_file sumo\OM.sumocfg --resume_from latest --save_dir ./results
+# Compare RL vs Webster-Pressure baseline
+python evall.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode compare
+
+# RL-only evaluation
+python evall.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode rl
+
+# IPPO evaluation
+python evall.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode rl --algorithm ippo --ckpt_dir ./checkpoints/ep0240
 ```
 
-### Evaluate a checkpoint
-
-```bash
-python -m mappo_project.evaluate --sim_file sumo\OM.sumocfg --save_dir ./results --checkpoint latest
-```
-
-### Run full ablation matrix
-
-```bash
-python -m mappo_project.run_experiments --sim_file sumo\OM.sumocfg
-```
-
-### Key CLI flags
+### Key CLI Flags
 
 | Flag | Description |
 |---|---|
-| `--algorithm` | `mappo_gat` (default), `flat_gat`, `ippo` |
-| `--aggregator` | `gat`, `flat_gat`, `mean`, `none` |
-| `--reward` | `backpressure` (default), `waiting_time`, `queue`, `max_pressure` |
-| `--adaptive_lr` / `--no-adaptive_lr` | Toggle KL-adaptive LR (default: on) |
-| `--ev_priority` | `default` or `none` |
-| `--seed_enable` | Deterministic per-episode seeding |
+| `--sim_file` | Path to SUMO `.sumocfg` file |
+| `--mode` | `compare` (default), `rl`, `webster` |
+| `--algorithm` | `mappo` (default), `ippo` |
+| `--gui` | `enable` or `disable` SUMO GUI |
+| `--report` | Generate HTML report |
+| `--n_episodes` | Number of training episodes |
 
-Pass `--help` on any entrypoint for the full list.
+## Evaluation Modes
 
----
-
-## Outputs
-
-Training creates the following under `--save_dir`:
-
-```
-results/
-├── checkpoints/
-├── plots/
-├── logs/
-├── tensorboard/
-└── evaluation_report.html
-```
-
-These files are regenerable and **not tracked** in the repository.
-
----
-
-## Validating metrics
-
-```bash
-python -m mappo_project.verify_xml_metrics --sim_file sumo\OM.sumocfg
-```
-
-Cross-checks TraCI-reported emissions against SUMO's own XML output.
-
----
+| Mode | Description |
+|---|---|
+| `compare` | Webster-Pressure vs RL (default) |
+| `rl` | RL-only evaluation |
+| `webster` | Webster-Pressure only (no checkpoint required) |
 
 ## Citation
 
 ```bibtex
-@misc{smarttraffic-om,
-  title = {{SmartTraffic-OM}: Multi-Agent RL for Adaptive Traffic Signal Control},
-  author = {{Sphinx University — FCIS}},
-  year = {2025},
-  howpublished = {\url{https://github.com/your-org/SmartTraffic-OM}}
+@misc{vision-driven-marl-traffic,
+  title     = {{Vision-Driven MARL Traffic Control}: Multi-Agent RL for Adaptive Traffic Signal Control},
+  author    = {{Sphinx University --- Faculty of Computers and Artificial Intelligence}},
+  year      = {2025},
+  url       = {https://github.com/mmm005721-hue/Vision-Driven-MARL-Traffic-Control},
+  license   = {MIT}
 }
 ```
 
----
-
 ## License
 
-Distributed under the MIT License. See `LICENSE` for more information.
+This project is licensed under the MIT License.

@@ -282,7 +282,7 @@ class FixedTimeController:
 
     Fixes applied
     -------------
-    FIX-1  Offset support
+    Offset support
         ``FIXED_TIME_PLANS`` carries a per-TLS ``offset`` (e.g. TL4 = 10 s).
         The original code ignored it, forcing all intersections to start on
         phase 0 simultaneously, which creates artificial platoon collisions and
@@ -291,7 +291,7 @@ class FixedTimeController:
         ``__init__`` (and ``reset``) so each TLS enters the simulation at the
         correct point in its pre-designed cycle.
 
-    FIX-2  Step / simulationStep ordering
+    Step / simulationStep ordering
         The original ``step()`` called ``setRedYellowGreenState`` **and**
         advanced ``_elapsed`` / rolled over ``_idx`` in the same call, which
         meant the phase could flip inside the same TraCI step that first
@@ -305,12 +305,12 @@ class FixedTimeController:
             2. traci.simulationStep() → SUMO moves vehicles under that signal
             3. ctrl._advance_clock()  → increment elapsed; roll over if needed
 
-    FIX-3  Yellow-phase integrity
+    Yellow-phase integrity
         ``setRedYellowGreenState`` overwrites SUMO's internal phase logic.
         If a yellow-phase string contains 'y', car-following models in SUMO
         honour it correctly — but only when it is applied for its full
-        programmed duration without interruption.  FIX-2 already guarantees
-        that; no additional change needed here.
+        programmed duration without interruption.  The step/simulationStep
+        ordering already guarantees that; no additional change needed here.
     """
 
     def __init__(self, tls_id: str):
@@ -347,7 +347,7 @@ class FixedTimeController:
     def _advance_clock(self) -> None:
         """Increment elapsed time and roll over to the next phase if due.
 
-        FIX-2: called by the episode loop after traci.simulationStep() so
+        Called by the episode loop after traci.simulationStep() so
         that SUMO always sees exactly ``duration`` full simulation steps for
         every phase, including yellow phases.
         """
@@ -404,7 +404,7 @@ class WebsterPressureController:
     def step(self):
         """Apply current phase state to SUMO (TraCI call only).
 
-        FIX-2: clock advancement moved to _advance_clock(), called after
+        Clock advancement moved to _advance_clock(), called after
         traci.simulationStep() in the episode loop.
         """
         _, state = self.phases[self._idx]

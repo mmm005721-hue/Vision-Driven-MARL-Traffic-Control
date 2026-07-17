@@ -4,36 +4,41 @@ __pycache__/
 *.pyo
 *.pyd
 *.egg-info/
+*.egg
 .Python
 build/
 dist/
 *.whl
-*.egg
+*.so
+*.dylib
 
 # Virtual environments
 venv/
 .venv/
 env/
+ENV/
 
 # Model checkpoints / training outputs (regenerable)
-results/
 checkpoints/
 *.pt
 *.pth
-xml_verify_out/
+onnx/
+*.onnx
+*.onnx.data
 
-# SUMO simulation outputs (both root and sumo/ folder)
+# SUMO simulation outputs
 tripinfo.xml
 emissions.xml
 fcd.xml
-sumo/tripinfo.xml
-sumo/emissions.xml
-sumo/fcd.xml
 emissions_out.xml
-*.tfevents.*
 
-# Archives / backups (no source control for zips)
+# TensorBoard logs
+*.tfevents.*
+tensorboard/
+
+# Archives / backups (no source control)
 *.zip
+*.tar
 *.rar
 *.7z
 
@@ -52,6 +57,7 @@ Desktop.ini
 
 # Logs
 *.log
+*.csv
 
 # Testing / coverage
 .coverage

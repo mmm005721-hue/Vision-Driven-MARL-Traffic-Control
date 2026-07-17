@@ -173,7 +173,7 @@ KL_ACTOR_LR  = 3e-4   # policy head (medium LR)
 KL_CRITIC_LR = 1e-3   # centralized critic (higher LR)
 KL_GAT_LR    = 1e-4   # GAT / intent-aggregator layers (lower LR)
 # KL target and LR clamp bounds
-KL_TARGET    = 0.01   # FIX-2c: lowered from 0.02 — true_kl (full distributional) is typically smaller than approx_kl
+KL_TARGET    = 0.01   # lowered from 0.02 — true_kl (full distributional) is typically smaller than approx_kl
 KL_LR_MIN    = 1e-5   # absolute lower bound on any LR
 KL_LR_MAX    = 5e-4   # absolute upper bound on any LR
 # Adjustment thresholds and multipliers

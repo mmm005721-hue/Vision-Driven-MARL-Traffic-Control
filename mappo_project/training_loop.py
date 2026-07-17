@@ -496,7 +496,7 @@ def _train_agents_on_collected(agents: dict, all_results: list[dict],
                   f"dec={counts['decreased']}  "
                   f"unch={counts['unchanged']})", flush=True)
 
-        # FIX-4: Diagnostic entropy + true_kl per episode so we can verify
+        # Diagnostic entropy + true_kl per episode so we can verify
         # the policy starts with high entropy (~ln(N_actions)) and true_kl
         # moves in a reasonable range (0.001-0.02) instead of freezing at ~0.
         _n_actions = getattr(ag, "action_dim", 8)
@@ -1654,7 +1654,7 @@ def _run_training_sequential(
             # (agent.last_mean_kl) is the sample-based PPO estimator
             # (mean(old_lp − new_lp)) kept for diagnostic comparison only.
             # The old comment claiming the reverse was stale — it predated
-            # the FIX-2 switch to batch_true_kl as the controller signal.
+            # the switch to batch_true_kl as the controller signal.
             # getattr guards keep this safe for any agent type that lacks
             # these attributes (e.g. IPPO agents, which don't track them).
             if kl_writer is not None and agent is not None:

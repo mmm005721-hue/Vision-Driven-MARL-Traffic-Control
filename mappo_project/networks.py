@@ -95,7 +95,7 @@ __all__ = ['ActorNetwork', 'CriticNetwork', 'HierarchicalGATAggregator', 'FlatGA
 
 
 # ---------------------------------------------------------------------------
-# FIX-3: Weight initialization helpers
+# Weight initialization helpers
 # ---------------------------------------------------------------------------
 # PyTorch defaults use kaiming_uniform_ (designed for ReLU), which produces
 # logits with large initial magnitude — causing the Categorical policy to
@@ -128,7 +128,7 @@ class ActorNetwork(nn.Module):
         self.action_head = nn.Linear(HIDDEN_DIM, action_dim)
         self.intent_head = nn.Linear(HIDDEN_DIM, intent_dim)
 
-        # FIX-3: Orthogonal init — feature_net with gain=sqrt(2) (ReLU),
+        # Orthogonal init — feature_net with gain=sqrt(2) (ReLU),
         # action_head with gain=0.01 (near-uniform initial policy),
         # intent_head with gain=1.0 (followed by tanh, no need for small gain).
         _relu_gain = nn.init.calculate_gain('relu')
@@ -162,7 +162,7 @@ class CriticNetwork(nn.Module):
         )
         self.value_head = nn.Linear(HIDDEN_DIM, 1)
 
-        # FIX-3: Orthogonal init — feature_net with gain=sqrt(2) (ReLU),
+        # Orthogonal init — feature_net with gain=sqrt(2) (ReLU),
         # value_head with gain=1.0 (linear value function, no saturation).
         _relu_gain = nn.init.calculate_gain('relu')
         self.feature_net.apply(lambda m: _init_weights(m, gain=_relu_gain))
@@ -217,7 +217,7 @@ class HierarchicalGATAggregator(nn.Module):
             self.global_Wk = nn.Linear(intent_dim, intent_dim, bias=False)
             self.global_Wv = nn.Linear(intent_dim, intent_dim, bias=False)
 
-            # FIX-3: Orthogonal init for fallback Q/K/V attention layers
+            # Orthogonal init for fallback Q/K/V attention layers
             for ml in (self.local_Wq, self.local_Wk, self.local_Wv):
                 ml.apply(lambda m: _init_weights(m, gain=nn.init.calculate_gain('relu')))
             for w in (self.global_Wq, self.global_Wk, self.global_Wv):
@@ -470,7 +470,7 @@ class FlatGATAggregator(nn.Module):
             self.Wk = nn.Linear(intent_dim, intent_dim, bias=False)
             self.Wv = nn.Linear(intent_dim, intent_dim, bias=False)
 
-            # FIX-3: Orthogonal init for fallback Q/K/V attention layers
+            # Orthogonal init for fallback Q/K/V attention layers
             for w in (self.Wq, self.Wk, self.Wv):
                 _init_weights(w, gain=nn.init.calculate_gain('relu'))
 

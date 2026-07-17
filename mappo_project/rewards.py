@@ -211,12 +211,6 @@ class MaxPressureReward(BaseRewardFunction):
             q_out = _lane_queue(out_lane) / qcap
             pressure += (q_in - q_out)
 
-        # FIX-1 (sign error): raw = pressure was POSITIVE when upstream queue
-        # exceeded downstream queue, which *rewarded* the agent for choosing
-        # phases where pressure is high — the opposite of MaxPressure control
-        # (Varaiya 2013).  BackPressureReward uses raw = -(pressure/n_pairs)
-        # for the same reason.  Negate here so the agent is rewarded for
-        # *reducing* pressure (serving movements with high upstream queues).
         raw = -pressure
 
         if EV_PRIORITY_ENABLED and (ev_phi_prev != 0.0 or ev_phi_curr != 0.0):

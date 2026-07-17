@@ -19,7 +19,7 @@ Adjustment rule (standard adaptive-KL):
     KL < 0.5 * kl_target  →  lr *= 1.3   (policy changing too little)
     otherwise              →  lr unchanged
 
-Safeguards against runaway LR inflation (FIX-3):
+Safeguards against runaway LR inflation:
     1. Degenerate guard:  KL ≤ 0.0 or NaN → skip (policy saturated or
        numerical issue).
     2. Deadband floor:    KL < kl_floor (default 1e-4) → "unchanged".
@@ -77,7 +77,7 @@ import torch.optim as optim
 # ---------------------------------------------------------------------------
 # Default hyperparameters
 # ---------------------------------------------------------------------------
-KL_TARGET_DEFAULT   = 0.01   # FIX-2b: lowered from 0.02 — true_kl (full distributional) is typically smaller than the old approx_kl estimator, so a lower target keeps the controller from always firing "too low"
+KL_TARGET_DEFAULT   = 0.01   # lowered from 0.02 — true_kl (full distributional) is typically smaller than the old approx_kl estimator, so a lower target keeps the controller from always firing "too low"
 ACTOR_LR_DEFAULT    = 3e-4
 CRITIC_LR_DEFAULT   = 1e-3
 GAT_LR_DEFAULT      = 1e-4

@@ -245,8 +245,8 @@ class KLDiagnosticsWriter:
       * true_kl   -- the full distributional KL(old || new) computed from
         the complete logit vectors (compute_kl_from_logits).  Mathematically
         guaranteed >= 0 (Gibbs' inequality).  This IS the signal fed into
-        KLAdaptiveLRController and KLAdaptiveClipController (see FIX-2 in
-        agent.py train_epoch()).
+        KLAdaptiveLRController and KLAdaptiveClipController (see agent.py
+        train_epoch()).
 
     Purely additive logging -- does not touch training behavior.
 

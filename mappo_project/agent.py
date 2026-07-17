@@ -998,7 +998,7 @@ class MAPPOAgent:
                     self.critic_optimizer.step()
 
                 total_loss    += float(loss.item())
-                total_entropy += float(entropy.item())  # FIX-BUG-1: track entropy per batch
+                total_entropy += float(entropy.item())
 
                 # ── KL-ADAPTIVE LR ──────────────────────────────────────────
                 # Step 1: Compute KL divergence between old and new policy
@@ -1034,12 +1034,12 @@ class MAPPOAgent:
                         # so this adds no extra forward pass). Mathematically
                         # guaranteed >= 0 (up to floating-point precision) by
                         # Gibbs' inequality.  This IS the signal fed into
-                        # _kl_controller and _clip_controller (FIX-2).
+                        # _kl_controller and _clip_controller.
                         batch_true_kl = compute_kl_from_logits(
                             logits.float(), post_logits.float())
 
                     # Step 2: Adjust LRs based on observed KL
-                    # FIX-2 (KL signal): Previously used batch_kl (approx_kl),
+                    # Previously used batch_kl (approx_kl),
                     # a high-variance sample-based estimator computed on selected
                     # actions only, re-evaluated on the same mini-batch right
                     # after its own gradient step.  This gives a noisy, possibly
@@ -1309,7 +1309,7 @@ class MAPPOAgent:
         self._pending_critic_scheduler_sd = None
 
     def _check_entropy_collapse(self, current_entropy: float) -> None:
-        """FIX-BUG-1: Monitor entropy per episode. If entropy < 0.01 for 3 consecutive
+        """Monitor entropy per episode. If entropy < 0.01 for 3 consecutive
         episodes -> warn and temporarily 2x entropy_coeff for next 5 episodes, then restore.
         Prevents the policy from permanently collapsing to a deterministic distribution."""
         self._entropy_history.append(current_entropy)
@@ -1319,7 +1319,7 @@ class MAPPOAgent:
             self._entropy_boost_remaining -= 1
             if self._entropy_boost_remaining == 0:
                 self.entropy_coeff = self._base_entropy_coeff
-                print(f"  [FIX-BUG-1] {self.tls_id}: entropy boost expired -- "
+                print(f"  [ENTROPY] {self.tls_id}: entropy boost expired -- "
                       f"entropy_coeff restored to {self.entropy_coeff:.4f}", flush=True)
 
         # Check last 3 episodes for collapse (only when not already in a boost window)

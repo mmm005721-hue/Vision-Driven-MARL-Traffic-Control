@@ -16,7 +16,7 @@ This project implements a multi-agent reinforcement learning system that optimiz
 
 ```
 Vision-Driven-MARL-Traffic-Control/
-├── evall.py                      # Evaluation script (Webster-Pressure baseline)
+├── evalaution.py                      # Evaluation script (Webster-Pressure baseline)
 ├── requirements.txt              # Python dependencies
 │
 ├── mappo_project/                # Core Python package
@@ -98,13 +98,13 @@ python mappo_project/training_loop_vanilla_ppo.py --sim_file sumo_train/sumofile
 
 ```bash
 # Compare RL vs Webster-Pressure baseline
-python evall.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode compare
+python evalaution.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode compare
 
 # RL-only evaluation
-python evall.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode rl
+python evalaution.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode rl
 
 # IPPO evaluation
-python evall.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode rl --algorithm ippo --ckpt_dir ./checkpoints/ep0240
+python evalaution.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode rl --algorithm ippo --ckpt_dir ./checkpoints/ep0240
 ```
 
 ### Key CLI Flags

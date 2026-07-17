@@ -4,46 +4,36 @@ __pycache__/
 *.pyo
 *.pyd
 *.egg-info/
-*.egg
 .Python
 build/
 dist/
 *.whl
-*.so
-*.dylib
+*.egg
 
 # Virtual environments
 venv/
 .venv/
 env/
-ENV/
 
 # Model checkpoints / training outputs (regenerable)
+results/
 checkpoints/
 *.pt
 *.pth
-onnx/
-*.onnx
-*.onnx.data
+xml_verify_out/
 
-# Training results (large, regenerable)
-results/
-hgSAC_hgsac/
-
-# SUMO simulation outputs
+# SUMO simulation outputs (both root and sumo/ folder)
 tripinfo.xml
 emissions.xml
 fcd.xml
+sumo/tripinfo.xml
+sumo/emissions.xml
+sumo/fcd.xml
 emissions_out.xml
-sumo_eval/
-
-# TensorBoard logs
 *.tfevents.*
-tensorboard/
 
-# Archives / backups (no source control)
+# Archives / backups (no source control for zips)
 *.zip
-*.tar
 *.rar
 *.7z
 
@@ -62,21 +52,8 @@ Desktop.ini
 
 # Logs
 *.log
-*.csv
 
 # Testing / coverage
 .coverage
 htmlcov/
 .pytest_cache/
-
-# Misc temporary files
-New\ folder/
-New\ folder (2)/
-N/
-New\ Text\ Document.txt
-
-# Nested project copy (archives + duplicate source)
-Vision-Driven-MARL-Traffic-Control/
-
-# Personal files
-mappo_project/photo_*.jpg

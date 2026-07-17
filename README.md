@@ -41,14 +41,14 @@ Vision-Driven-MARL-Traffic-Control/
 │   ├── xml_metrics.py            # XML metrics parser
 │   └── verify_xml_metrics.py     # Cross-check TraCI vs SUMO XML metrics
 │
-├── sumo_train/sumofiles/         # SUMO network files for training
+├── sumo_train/         # SUMO network files for training
 │   ├── OM.sumocfg                # SUMO simulation config
 │   ├── OM.net.xml                # Road network
 │   ├── OM.rou.xml                # Vehicle routes
 │   ├── OM.add.xml                # Detectors and additional logic
 │   └── e2_*.xml                  # Lane-area detector files
 │
-└── sumo_eval/sumo_eval/          # SUMO network files for evaluation
+└── sumo_eval/          # SUMO network files for evaluation
     ├── OM.sumocfg                # SUMO simulation config
     ├── OM.net.xml                # Road network
     ├── OM.rou.xml                # Vehicle routes
@@ -81,30 +81,30 @@ sumo --version   # should print SUMO version >= 1.18
 ### Train MAPPO + Hierarchical GAT (default)
 
 ```bash
-python mappo_project/training_loop.py --sim_file sumo_train/sumofiles/OM.sumocfg --n_episodes 300
+python mappo_project/training_loop.py --sim_file sumo_train/OM.sumocfg --n_episodes 300
 ```
 
 ### Train baselines
 
 ```bash
 # IPPO
-python mappo_project/training_loop_ippo.py --sim_file sumo_train/sumofiles/OM.sumocfg
+python mappo_project/training_loop_ippo.py --sim_file sumo_train/OM.sumocfg
 
 # Vanilla PPO
-python mappo_project/training_loop_vanilla_ppo.py --sim_file sumo_train/sumofiles/OM.sumocfg
+python mappo_project/training_loop_vanilla_ppo.py --sim_file sumo_train/OM.sumocfg
 ```
 
 ### Evaluate
 
 ```bash
 # Compare RL vs Webster-Pressure baseline
-python evalaution.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode compare
+python evalaution.py --sim_file sumo_eval/OM.sumocfg --mode compare
 
 # RL-only evaluation
-python evalaution.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode rl
+python evalaution.py --sim_file sumo_eval/OM.sumocfg --mode rl
 
 # IPPO evaluation
-python evalaution.py --sim_file sumo_eval/sumo_eval/OM.sumocfg --mode rl --algorithm ippo --ckpt_dir ./checkpoints/ep0240
+python evalaution.py --sim_file sumo_eval/OM.sumocfg --mode rl --algorithm ippo --ckpt_dir ./checkpoints/ep0240
 ```
 
 ### Key CLI Flags

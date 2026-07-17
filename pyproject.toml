@@ -55,8 +55,10 @@ onnx = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/your-org/SmartTraffic-OM"
-Documentation = "https://github.com/your-org/SmartTraffic-OM#readme"
+Homepage = "https://github.com/mmm005721-hue/Vision-Driven-MARL-Traffic-Control"
+Documentation = "https://github.com/mmm005721-hue/Vision-Driven-MARL-Traffic-Control#readme"
+Repository = "https://github.com/mmm005721-hue/Vision-Driven-MARL-Traffic-Control"
+Issues = "https://github.com/mmm005721-hue/Vision-Driven-MARL-Traffic-Control/issues"
 
 [project.scripts]
 smart-traffic-train = "mappo_project.training_loop:main"

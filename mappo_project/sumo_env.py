@@ -776,6 +776,8 @@ def _start_sumo(sumo_cmd, port=8813):
                 pass
             if _sumo_err:
                 print(f"\n    [SUMO ERROR OUTPUT]\n{_sumo_err}\n", flush=True)
+            _kill_sumo(proc)
+            time.sleep(1.0)
             raise RuntimeError(
                 f"SUMO exited prematurely (rc={rc}) -- check your .sumocfg and network files.")
         time.sleep(0.5)
